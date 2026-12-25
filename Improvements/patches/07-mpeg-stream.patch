@@ -1,0 +1,141 @@
+--- a/src/core/lib/AudioParsers.mjs
++++ b/src/core/lib/AudioParsers.mjs
+@@ -15,7 +15,7 @@
+     safeUtf8, decodeLatin1Trim,
+ } from "./AudioBytes.mjs";
+ 
+-/** Parses MP3 metadata: ID3v2 frames, ID3v1 footer, APEv2 tags. */
++/** Parses MP3 metadata: ID3v2 frames, ID3v1 footer, APEv2 tags and the MPEG audio stream. */
+ export function parseMp3(b, report, maxTextBytes = 1024 * 512) {
+     processId3v2(b, report, maxTextBytes);
+     processId3v1(b, report);
+@@ -34,8 +34,102 @@
+             recordElevenLabsMetadata(report, `apev2:${item.key}`, item);
+         }
+     }
++
++    const mpeg = parseMpegStream(b, id3v2TagLength(b));
++    if (mpeg) {
++        report.tags.raw.mpeg = mpeg;
++        setCommonDuration(report, mpeg.duration_seconds);
++    }
+ }
+ 
++/** Reads an MPEG audio frame header, returning null unless every field is valid. */
++function readMpegFrameHeader(b, off) {
++    if (off + 4 > b.length || b[off] !== 0xff || (b[off + 1] & 0xe0) !== 0xe0) return null;
++    const version = [2.5, null, 2, 1][(b[off + 1] >> 3) & 0x03];
++    const layer = [null, 3, 2, 1][(b[off + 1] >> 1) & 0x03];
++    const baseRate = [44100, 48000, 32000][(b[off + 2] >> 2) & 0x03];
++    if (!version || !layer || !baseRate) return null;
++
++    const bitrate = MPEG_BITRATES[version === 1 ? `1-${layer}` : layer === 1 ? "2-1" : "2-2"][b[off + 2] >> 4];
++    if (!bitrate) return null;
++
++    const sampleRate = baseRate / (version === 1 ? 1 : version === 2 ? 2 : 4);
++    const padding = (b[off + 2] >> 1) & 0x01;
++    const samples = layer === 1 ? 384 : layer === 3 && version !== 1 ? 576 : 1152;
++    const length = layer === 1 ?
++        (Math.floor(12000 * bitrate / sampleRate) + padding) * 4 :
++        Math.floor(samples * 125 * bitrate / sampleRate) + padding;
++    return { version, layer, bitrate, sampleRate, samples, length, mode: b[off + 3] >> 6 };
++}
++
++/** Finds the first MPEG audio frame at or shortly after start that is followed by a matching frame. */
++function findMpegFrame(b, start) {
++    const limit = Math.min(b.length - 4, start + 65536);
++    for (let off = start; off <= limit; off++) {
++        const frame = readMpegFrameHeader(b, off);
++        if (!frame) continue;
++        const next = readMpegFrameHeader(b, off + frame.length);
++        if (next && next.version === frame.version && next.layer === frame.layer && next.sampleRate === frame.sampleRate)
++            return { ...frame, off };
++    }
++    return null;
++}
++
++/** Summarizes the MPEG audio stream and any Xing/Info/VBRI header left by the encoder. */
++function parseMpegStream(b, start) {
++    const frame = findMpegFrame(b, start);
++    if (!frame) return null;
++
++    const vbr = parseMpegVbrHeader(b, frame);
++    const seconds = vbr?.frames ? vbr.frames * frame.samples / frame.sampleRate : 0;
++    return {
++        version: `MPEG-${frame.version}`,
++        layer: "I".repeat(frame.layer),
++        bitrate_kbps: vbr?.bytes && seconds ? Math.round(vbr.bytes * 8 / seconds / 1000) : frame.bitrate,
++        bitrate_mode: vbr?.mode || null,
++        sample_rate: frame.sampleRate,
++        channel_mode: ["Stereo", "Joint stereo", "Dual channel", "Mono"][frame.mode],
++        first_frame_offset: frame.off,
++        ...(vbr ? { header: vbr.header, frame_count: vbr.frames, encoder: vbr.encoder } : {}),
++        ...(seconds ? { duration_seconds: seconds } : {}),
++    };
++}
++
++/** Parses the Xing/Info or VBRI header held in the first frame of most MP3 files. */
++function parseMpegVbrHeader(b, frame) {
++    if (frame.layer !== 3) return null;
++    const vbri = frame.off + 36;
++    if (ascii4(b, vbri) === "VBRI" && vbri + 18 <= b.length)
++        return { header: "VBRI", mode: "VBR", bytes: u32be(b, vbri + 10), frames: u32be(b, vbri + 14), encoder: "Fraunhofer" };
++
++    // The header follows the side information, whose size depends on version and channels
++    const mono = frame.mode === 3;
++    const xing = frame.off + 4 + (frame.version === 1 ? (mono ? 17 : 32) : (mono ? 9 : 17));
++    const header = ascii4(b, xing);
++    if ((header !== "Xing" && header !== "Info") || xing + 8 > b.length) return null;
++
++    const flags = u32be(b, xing + 4);
++    let pos = xing + 8;
++    const readField = (flag, size) => {
++        if (!(flags & flag)) return null;
++        const value = pos + 4 <= b.length ? u32be(b, pos) : null;
++        pos += size;
++        return value;
++    };
++    const frames = readField(0x01, 4);
++    const bytes = readField(0x02, 4);
++    readField(0x04, 100);
++    readField(0x08, 4);
++    const encoder = decodeLatin1Trim(b.slice(pos, pos + 9));
++    return {
++        header,
++        mode: header === "Info" ? "CBR" : "VBR",
++        frames,
++        bytes,
++        encoder: /^[A-Za-z][\x20-\x7e]{3,}$/.test(encoder) ? encoder : null,
++    };
++}
++
+ /** Iterates ID3v2 frames and populates the report. */
+ function processId3v2(b, report, maxTextBytes) {
+     report.detections.metadata_systems.push("id3v2");
+@@ -969,6 +1063,15 @@
+         truncated: state.count >= state.max,
+     };
+ }
++
++/** Bitrates in kb/s by header index, keyed by MPEG version (1, or 2 for 2 and 2.5) and layer. */
++const MPEG_BITRATES = {
++    "1-1": [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
++    "1-2": [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
++    "1-3": [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
++    "2-1": [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
++    "2-2": [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
++};
+ 
+ const ID3_FRAME_DESCRIPTIONS = {
+     TIT2: "Title/songname/content description", TPE1: "Lead performer(s)/Soloist(s)",
+--- a/src/core/operations/ExtractAudioMetadata.mjs
++++ b/src/core/operations/ExtractAudioMetadata.mjs
+@@ -452,6 +452,8 @@
+         }
+         listSection(forensic.osint_next_steps, "Attribution Next Steps", (step) =>
+             row(step.method || "(step)", step));
++
++        objSection(data.tags?.raw?.mpeg, "MPEG Audio Stream");
+ 
+         const id3v2Frames = data.tags?.raw?.id3v2?.frames || [];
+         const geobFrames = id3v2Frames.filter((f) => f.geob);

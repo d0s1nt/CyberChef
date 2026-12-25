@@ -1,0 +1,187 @@
+--- a/src/core/lib/AudioParsers.mjs
++++ b/src/core/lib/AudioParsers.mjs
+@@ -285,6 +285,17 @@
+             id: `${key}_0`, source: `riff:${c.id}`, content_type: "application/xml",
+             byte_length: payload.length, description: `${c.id} chunk`, filename: null,
+         });
++    }
++
++    if (c.id === "C2PA") {
++        const jumbf = parseJumbfContainer(b.slice(c.dataOff, c.dataOff + c.size));
++        recordC2paCarrier(report, {
++            source: "riff:C2PA",
++            content_type: C2PA_CONTENT_TYPE,
++            filename: null,
++            description: "C2PA chunk",
++            byte_length: c.size,
++        }, jumbf.boxes.length ? jumbf : null);
+     }
+ 
+     if (c.id === "avih") {
+@@ -483,19 +494,14 @@
+ 
+     for (const payload of payloads) {
+         recordElevenLabsMetadata(report, `mp4:${payload.path}`, payload);
+-        if (payload.object_jumbf) {
+-            report.provenance.c2pa.present = true;
+-            pushUnique(report.detections.provenance_systems, "c2pa");
+-            if (!report.provenance.c2pa.carrier) {
+-                report.provenance.c2pa.carrier = {
+-                    source: `mp4:${payload.path}`,
+-                    content_type: payload.content_type || null,
+-                    filename: null,
+-                    description: payload.type,
+-                    byte_length: payload.byte_length,
+-                };
+-            }
+-            applyC2paJumbfMetadata(report, payload.object_jumbf);
++        if (payload.object_jumbf || payload.content_type === C2PA_CONTENT_TYPE) {
++            recordC2paCarrier(report, {
++                source: `mp4:${payload.path}`,
++                content_type: payload.content_type || null,
++                filename: null,
++                description: payload.type,
++                byte_length: payload.byte_length,
++            }, payload.object_jumbf);
+         }
+     }
+ }
+@@ -880,6 +886,9 @@
+     cbor: "CBOR assertion",
+     json: "JSON assertion",
+ };
++const C2PA_CONTENT_TYPE = "application/c2pa";
++/** Extended type of the ISO BMFF uuid box that carries a C2PA manifest store. */
++const C2PA_BMFF_UUID = "d8fec3d61b0e483c92975828877ec481";
+ const COSE_HEADER_LABELS = {
+     "1": "alg",
+     "2": "crit",
+@@ -1709,15 +1718,71 @@
+ /** Converts unsigned 32-bit to signed 32-bit. */
+ function s32Value(value) {
+     return value > 0x7fffffff ? value - 0x100000000 : value;
++}
++
++/** Records where a C2PA manifest store was found and applies its decoded fields. */
++function recordC2paCarrier(report, carrier, jumbf) {
++    report.provenance.c2pa.present = true;
++    pushUnique(report.detections.provenance_systems, "c2pa");
++    if (!report.provenance.c2pa.carrier) report.provenance.c2pa.carrier = carrier;
++    applyC2paJumbfMetadata(report, jumbf);
++}
++
++/** Reads the FullBox header and purpose string that precede JUMBF data in a C2PA uuid box. */
++function readC2paUuidHeader(b, off, end) {
++    const purposeField = readNullTerminated(b.subarray(0, end), off + 4, 0);
++    const purpose = decodeLatin1Trim(purposeField.valueBytes) || null;
++    // Every purpose except "merkle" is followed by a 64-bit offset to the first Merkle box
++    const next = purposeField.next + (purpose === "merkle" ? 0 : 8);
++    return { purpose, next: Math.min(next, end) };
++}
++
++/** Finds the active manifest, which C2PA defines as the last manifest in the store. */
++function findActiveC2paManifest(jumbf) {
++    // The last manifest is unknown if the box limit cut the store short
++    if (jumbf.truncated) return null;
++    const store = jumbf.boxes?.find((box) => box.description?.label === "c2pa");
++    const manifests = (store?.children || []).filter((box) => box.type === "jumb" && box.description?.label);
++    if (manifests.length) {
++        const active = manifests[manifests.length - 1];
++        return { urn: active.description.label, path: active.path };
++    }
++    const urns = (jumbf.labels || []).filter((label) => /^urn:(c2pa|uuid):/i.test(label));
++    return urns.length ? { urn: urns[urns.length - 1], path: null } : null;
+ }
+ 
++/** Returns the text of a CBOR string, which may have been expanded with a decoded sidecar. */
++function c2paText(value) {
++    const text = typeof value === "string" ? value : value?.value;
++    return typeof text === "string" && text ? text : null;
++}
++
++/** Names the software that produced a claim (v1 claim_generator or v2 claim_generator_info). */
++function c2paClaimGenerator(claim) {
++    const info = Array.isArray(claim?.claim_generator_info) ? claim.claim_generator_info[0] : claim?.claim_generator_info;
++    const name = c2paText(info?.name);
++    if (name) return [name, c2paText(info.version)].filter(Boolean).join(" ");
++    return c2paText(claim?.claim_generator);
++}
++
++/** Copies claim and signature summary fields from one of the active manifest's payloads. */
++function applyActiveC2paPayload(c2pa, label, value) {
++    if (/^c2pa\.claim(\.v\d+)?$/.test(label || "")) {
++        const store = c2pa.manifest_store;
++        store.claim_generator = store.claim_generator || c2paClaimGenerator(value);
++        store.instance_id = store.instance_id || c2paText(value?.instanceID);
++    } else if (label === "c2pa.signature") {
++        c2pa.signature.algorithm = c2pa.signature.algorithm || value?.protected_headers?.alg?.name || null;
++    }
++}
++
+ /** Applies decoded C2PA/JUMBF fields to the normalized provenance layer. */
+ function applyC2paJumbfMetadata(report, jumbf) {
+     if (!jumbf) return;
+ 
+-    const activeManifest = jumbf.labels?.find((label) => /^urn:c2pa:/i.test(label));
++    const activeManifest = findActiveC2paManifest(jumbf);
+     if (activeManifest && !report.provenance.c2pa.manifest_store.active_manifest_urn)
+-        report.provenance.c2pa.manifest_store.active_manifest_urn = activeManifest;
++        report.provenance.c2pa.manifest_store.active_manifest_urn = activeManifest.urn;
+     report.provenance.c2pa.jumbf = {
+         format: jumbf.format,
+         box_count: jumbf.box_count,
+@@ -1735,6 +1800,8 @@
+             label: payload.label || null,
+             value,
+         });
++        if (activeManifest?.path && payload.path.startsWith(`${activeManifest.path}.`))
++            applyActiveC2paPayload(report.provenance.c2pa, payload.label, value);
+     }
+ }
+ 
+@@ -3265,6 +3332,12 @@
+         if (atom.type === "uuid" && contentOff + 16 <= atomEnd) {
+             entry.uuid = bytesToHex(b.slice(contentOff, contentOff + 16));
+             contentOff += 16;
++            if (entry.uuid === C2PA_BMFF_UUID) {
++                const c2pa = readC2paUuidHeader(b, contentOff, atomEnd);
++                entry.content_type = C2PA_CONTENT_TYPE;
++                entry.c2pa_purpose = c2pa.purpose;
++                contentOff = c2pa.next;
++            }
+             entry.byte_length = Math.max(0, atomEnd - contentOff);
+         }
+         const payload = b.slice(contentOff, atomEnd);
+@@ -4135,16 +4208,13 @@
+             if (objectMetadata.object_image) embedded.metadata = objectMetadata.object_image;
+         }
+         if (objectMetadata.object_jumbf || /c2pa|jumbf/i.test(mime || "")) {
+-            report.provenance.c2pa.present = true;
+-            pushUnique(report.detections.provenance_systems, "c2pa");
+-            report.provenance.c2pa.carrier = report.provenance.c2pa.carrier || {
++            recordC2paCarrier(report, {
+                 source: "matroska:Attachment",
+                 content_type: mime,
+                 filename,
+                 description,
+                 byte_length: bytes.length,
+-            };
+-            applyC2paJumbfMetadata(report, objectMetadata.object_jumbf);
++            }, objectMetadata.object_jumbf);
+         }
+         recordElevenLabsMetadata(report, `matroska:Attachment:${filename || rows.length}`, row);
+         rows.push(row);
+--- a/src/core/operations/ExtractAudioMetadata.mjs
++++ b/src/core/operations/ExtractAudioMetadata.mjs
+@@ -545,6 +545,11 @@
+             }
+             if (data.provenance.c2pa.manifest_store?.active_manifest_urn)
+                 html += row("Active manifest", data.provenance.c2pa.manifest_store.active_manifest_urn);
++            if (data.provenance.c2pa.manifest_store?.claim_generator)
++                html += row("Claim generator", data.provenance.c2pa.manifest_store.claim_generator);
++            if (data.provenance.c2pa.signature?.algorithm)
++                html += row("Signature algorithm", data.provenance.c2pa.signature.algorithm);
++            html += row("Signature validation", "Not performed (manifest structure is decoded, not verified)");
+             if (data.provenance.c2pa.jumbf) {
+                 const jumbf = data.provenance.c2pa.jumbf;
+                 html += section("C2PA/JUMBF Structure");

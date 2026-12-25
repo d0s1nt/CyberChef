@@ -19,15 +19,21 @@ export function makeEmptyReport(filename, byteLength, container) {
             byte_length: byteLength,
             container: { type: container.type, brand: container.brand || null, mime: container.mime || null },
         },
-        detections: { metadata_systems: [], provenance_systems: [] },
+        detections: { metadata_systems: [], provenance_systems: [], forensic_systems: [] },
         tags: {
             common: {
                 title: null, artist: null, album: null, date: null, track: null,
                 genre: null, comment: null, composer: null, copyright: null, language: null,
+                software: null, make: null, model: null, location: null,
             },
             raw: {},
         },
         embedded: [],
+        forensic: {
+            attribution_summary: { signals: [], limitations: [] },
+            host_artifacts: null,
+            osint_next_steps: [],
+        },
         provenance: {
             c2pa: {
                 present: false,
@@ -61,6 +67,8 @@ export function sniffContainer(b) {
         return { type: "wma", mime: "audio/x-ms-wma" };
     if (b.length >= 12 && ascii4(b, 0) === "RIFF" && ascii4(b, 8) === "WAVE")
         return { type: "wav", mime: "audio/wav" };
+    if (b.length >= 12 && ascii4(b, 0) === "RIFF" && ascii4(b, 8) === "AVI ")
+        return { type: "avi", mime: "video/x-msvideo" };
     if (b.length >= 12 && ascii4(b, 0) === "BW64" && ascii4(b, 8) === "WAVE")
         return { type: "bw64", mime: "audio/wav" };
     if (b.length >= 4 && ascii4(b, 0) === "fLaC")
@@ -73,6 +81,12 @@ export function sniffContainer(b) {
         const brand = ascii4(b, 8);
         const isM4A = brand === "M4A " || brand === "M4B " || brand === "M4P ";
         return { type: isM4A ? "m4a" : "mp4", mime: isM4A ? "audio/mp4" : "video/mp4", brand };
+    }
+    if (b.length >= 8 && (ascii4(b, 4) === "moov" || ascii4(b, 4) === "mdat" || ascii4(b, 4) === "wide"))
+        return { type: "mov", mime: "video/quicktime" };
+    if (b.length >= 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) {
+        const docTypeIdx = indexOfAscii(b, "webm", 0, Math.min(b.length, 4096));
+        return docTypeIdx >= 0 ? { type: "webm", mime: "video/webm" } : { type: "matroska", mime: "video/x-matroska" };
     }
     if (b.length >= 12 && ascii4(b, 0) === "FORM") {
         const formType = ascii4(b, 8);

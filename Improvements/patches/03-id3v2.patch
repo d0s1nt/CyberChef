@@ -1,0 +1,345 @@
+--- a/src/core/lib/AudioBytes.mjs
++++ b/src/core/lib/AudioBytes.mjs
+@@ -53,6 +53,24 @@
+     return ((b0 & 0x7f) << 21) | ((b1 & 0x7f) << 14) | ((b2 & 0x7f) << 7) | (b3 & 0x7f);
+ }
+ 
++/** @returns {number} Total length of an ID3v2 tag at the start of the data, or 0 if there is none. */
++export function id3v2TagLength(b) {
++    if (b.length < 10 || b[0] !== 0x49 || b[1] !== 0x44 || b[2] !== 0x33) return 0;
++    const hasFooter = b[3] === 4 && (b[5] & 0x10) !== 0;
++    return 10 + synchsafeToInt(b[6], b[7], b[8], b[9]) + (hasFooter ? 10 : 0);
++}
++
++/** @returns {Uint8Array} Bytes with ID3v2 unsynchronisation reversed (0xFF 0x00 becomes 0xFF). */
++export function removeUnsynchronisation(bytes) {
++    const out = new Uint8Array(bytes.length);
++    let length = 0;
++    for (let i = 0; i < bytes.length; i++) {
++        out[length++] = bytes[i];
++        if (bytes[i] === 0xff && bytes[i + 1] === 0x00) i++;
++    }
++    return out.slice(0, length);
++}
++
+ /** @returns {string} Decoded UTF-16LE byte range, nulls stripped. */
+ export function decodeUtf16LE(b, off, len) {
+     if (len <= 0 || off + len > b.length) return "";
+@@ -81,8 +99,10 @@
+ /** @returns {string} Text decoded using ID3v2 encoding byte (0=latin1, 1=utf16, 2=utf16be, 3=utf8). */
+ export function decodeText(bytes, encoding) {
+     if (!bytes || bytes.length === 0) return "";
++    // TextDecoder treats "utf-16" as little-endian and does not act on a big-endian BOM
++    const bigEndianBom = encoding === 1 && bytes[0] === 0xfe && bytes[1] === 0xff;
+     try {
+-        return new TextDecoder(ID3_ENCODINGS[encoding] || "utf-16").decode(bytes);
++        return new TextDecoder(bigEndianBom ? "utf-16be" : ID3_ENCODINGS[encoding] || "utf-16").decode(bytes);
+     } catch {
+         return safeUtf8(bytes);
+     }
+--- a/src/core/lib/AudioMetaSchema.mjs
++++ b/src/core/lib/AudioMetaSchema.mjs
+@@ -8,7 +8,7 @@
+ 
+ /* eslint-disable camelcase */
+ 
+-import { ascii4, indexOfAscii } from "./AudioBytes.mjs";
++import { ascii4, id3v2TagLength, indexOfAscii } from "./AudioBytes.mjs";
+ 
+ /** Builds the empty report skeleton ready for a format parser to populate. */
+ export function makeEmptyReport(filename, byteLength, container) {
+@@ -53,8 +53,13 @@
+ 
+ /** Detects the audio container format from magic bytes. */
+ export function sniffContainer(b) {
+-    if (b.length >= 3 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33)
++    if (b.length >= 3 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) {
++        // ID3v2 tags are also prepended to FLAC and ADTS AAC streams
++        const audio = id3v2TagLength(b);
++        if (ascii4(b, audio) === "fLaC") return { type: "flac", mime: "audio/flac" };
++        if (b[audio] === 0xff && (b[audio + 1] & 0xf6) === 0xf0) return { type: "aac", mime: "audio/aac" };
+         return { type: "mp3", mime: "audio/mpeg" };
++    }
+     if (b.length >= 2 && b[0] === 0xff && (b[1] & 0xe0) === 0xe0) {
+         if ((b[1] & 0x06) === 0x00) return { type: "aac", mime: "audio/aac" };
+         return { type: "mp3", mime: "audio/mpeg" };
+--- a/src/core/lib/AudioParsers.mjs
++++ b/src/core/lib/AudioParsers.mjs
+@@ -10,7 +10,7 @@
+ 
+ import {
+     ascii4, indexOfAscii,
+-    u32be, u32le, u16le, u64le, synchsafeToInt,
++    u32be, u32le, u16le, u64le, synchsafeToInt, id3v2TagLength, removeUnsynchronisation,
+     decodeUtf16LE, readNullTerminated, decodeText,
+     safeUtf8, decodeLatin1Trim,
+ } from "./AudioBytes.mjs";
+@@ -40,10 +40,13 @@
+         for (const f of id3.frames) {
+             const entry = { id: f.id, size: f.size, description: ID3_FRAME_DESCRIPTIONS[f.id] || null };
+ 
+-            if (f.id[0] === "T" && f.id !== "TXXX" && f.id !== "TXX") {
+-                const text = f.data?.length >= 1 ?
+-                    decodeText(f.data.slice(1), f.data[0]).replace(/\u0000/g, "").trim() :
+-                    "";
++            if (f.opaque) {
++                entry.decoded = {
++                    warning: `Frame is ${f.opaque}; contents not decoded`,
++                    data_hex_preview: bytesToHex(f.data.slice(0, 64)),
++                };
++            } else if (f.id[0] === "T" && f.id !== "TXXX" && f.id !== "TXX") {
++                const text = decodeId3TextValues(f.data);
+                 const encoded = decodeEncodedTextValue(text);
+                 const parsed = parseJsonMetadataValue(text);
+                 entry.decoded = encoded || parsed !== null ? {
+@@ -125,6 +128,22 @@
+     } else {
+         report.detections.metadata_systems = report.detections.metadata_systems.filter((x) => x !== "id3v2");
+     }
++}
++
++/** Decodes an ID3v2 text frame, keeping null-separated multiple values apart. */
++function decodeId3TextValues(data) {
++    if (!data?.length) return "";
++    return decodeText(data.slice(1), data[0])
++        .split("\u0000")
++        .map((value) => value.trim())
++        .filter(Boolean)
++        .join(" / ");
++}
++
++/** Sets the common duration field unless another source already provided it. */
++function setCommonDuration(report, seconds) {
++    if (Number.isFinite(seconds) && seconds > 0)
++        report.tags.common.duration = report.tags.common.duration || `${seconds.toFixed(3)} s`;
+ }
+ 
+ /** Appends a raw metadata entry to a lazily-created array. */
+@@ -287,6 +306,9 @@
+         });
+     }
+ 
++    if (c.id === "id3 " || c.id === "ID3 ")
++        processId3v2(b.subarray(c.dataOff, c.dataOff + c.size), report, maxTextBytes);
++
+     if (c.id === "C2PA") {
+         const jumbf = parseJumbfContainer(b.slice(c.dataOff, c.dataOff + c.size));
+         recordC2paCarrier(report, {
+@@ -360,7 +382,10 @@
+ export function parseFlac(b, report, maxTextBytes) {
+     report.detections.metadata_systems.push("flac_metablocks");
+ 
+-    const blocks = parseFlacMetaBlocks(b);
++    const tagLength = id3v2TagLength(b);
++    if (tagLength) processId3v2(b, report, maxTextBytes);
++
++    const blocks = parseFlacMetaBlocks(b, tagLength + 4);
+     report.tags.raw.flac = { blocks: [] };
+ 
+     for (const blk of blocks) {
+@@ -506,7 +531,7 @@
+     }
+ }
+ 
+-/** Best-effort AIFF/AIFC chunk scanning for NAME, AUTH, ANNO. */
++/** Best-effort AIFF/AIFC chunk scanning for text chunks, COMM and ID3. */
+ export function parseAiffBestEffort(b, report, maxTextBytes) {
+     report.detections.metadata_systems.push("aiff_chunks");
+     let off = 12;
+@@ -542,14 +567,47 @@
+             recordElevenLabsMetadata(report, `aiff:${id}`, parsedChunk);
+         }
+ 
++        if (id === "ID3 ") {
++            processId3v2(b.subarray(dataOff, dataOff + size), report, maxTextBytes);
++        } else if (id === "COMM" && size >= 18 && dataOff + 18 <= b.length) {
++            if (!report.tags.raw.aiff) report.tags.raw.aiff = { chunks: [] };
++            report.tags.raw.aiff.format = parseAiffFormat(b, dataOff, size);
++            setCommonDuration(report, report.tags.raw.aiff.format.duration_seconds);
++        }
++
+         off = dataOff + size + (size % 2);
+     }
+ 
+     if (!report.tags.raw.aiff) report.tags.raw.aiff = {};
+     report.tags.raw.aiff.chunk_index = chunks.slice(0, 500);
+ 
+-    const nameChunk = report.tags.raw.aiff?.chunks?.find((ch) => ch.id === "NAME")?.value;
+-    if (nameChunk) report.tags.common.title = report.tags.common.title || nameChunk;
++    for (const chunk of report.tags.raw.aiff.chunks || []) {
++        const field = AIFF_TO_COMMON[chunk.id];
++        const value = chunk.value.replace(/\u0000/g, "").trim();
++        if (value) report.tags.common[field] = report.tags.common[field] || value;
++    }
++}
++
++/** Parses the AIFF/AIFC COMM chunk. */
++function parseAiffFormat(b, off, size) {
++    const sampleFrames = u32be(b, off + 2);
++    const sampleRate = extended80(b, off + 8);
++    return {
++        channels: u16be(b, off),
++        sample_rate: sampleRate,
++        bits_per_sample: u16be(b, off + 6),
++        sample_frames: sampleFrames,
++        // Only AIFC has the compression type field
++        compression_type: ascii4(b, 8) === "AIFC" && size >= 22 ? ascii4(b, off + 18) || null : null,
++        ...(sampleRate ? { duration_seconds: sampleFrames / sampleRate } : {}),
++    };
++}
++
++/** Decodes a big-endian 80-bit extended float, returning null unless it is positive and finite. */
++function extended80(b, off) {
++    const exponent = (u16be(b, off) & 0x7fff) - 16383;
++    const value = u32be(b, off + 2) * 2 ** (exponent - 31) + u32be(b, off + 6) * 2 ** (exponent - 63);
++    return Number.isFinite(value) && value > 0 ? value : null;
+ }
+ 
+ const AAC_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+@@ -565,8 +623,13 @@
+ };
+ 
+ /** Parses AAC ADTS frame header for audio parameters. */
+-export function parseAacAdts(b, report) {
++export function parseAacAdts(b, report, maxTextBytes = 1024 * 512) {
+     report.detections.metadata_systems.push("adts_header");
++    const tagLength = id3v2TagLength(b);
++    if (tagLength) {
++        processId3v2(b, report, maxTextBytes);
++        b = b.subarray(tagLength);
++    }
+     if (b.length < 7) return;
+ 
+     const id = (b[1] >> 3) & 0x01;
+@@ -772,6 +835,7 @@
+     "WM/TRACKNUMBER": "track", "WM/COMPOSER": "composer", "WM/LANGUAGE": "language",
+ };
+ const ID3V1_TO_COMMON = { title: "title", artist: "artist", album: "album", year: "date", comment: "comment", genre: "genre", track: "track" };
++const AIFF_TO_COMMON = { NAME: "title", AUTH: "artist", ANNO: "comment", "(c) ": "copyright" };
+ const RIFF_TO_COMMON = { INAM: "title", IART: "artist", ICMT: "comment", IGNR: "genre", ICRD: "date", ICOP: "copyright" };
+ const ASF_CD_TO_COMMON = { title: "title", author: "artist", copyright: "copyright", description: "comment" };
+ const MP4_TO_COMMON = {
+@@ -961,14 +1025,17 @@
+ 
+     const major = mp3[3], minor = mp3[4], flags = mp3[5];
+     const tagSize = synchsafeToInt(mp3[6], mp3[7], mp3[8], mp3[9]);
+-    let offset = 10;
+-    let end = Math.min(mp3.length, 10 + tagSize);
+     const header = { version: `${major}.${minor}`, flags, tag_size: tagSize };
+-    if (major === 4 && (flags & 0x10)) {
+-        header.footer_present = true;
+-        end = Math.max(offset, end - 10);
+-    }
++    // The tag size excludes the footer, so the frames still run to the end of it
++    if (major === 4 && (flags & 0x10)) header.footer_present = true;
+ 
++    // Before v2.4 unsynchronisation covers the whole tag; from v2.4 it is applied per frame
++    const unsynchronised = (flags & 0x80) !== 0;
++    mp3 = mp3.subarray(10, 10 + tagSize);
++    if (unsynchronised && major < 4) mp3 = removeUnsynchronisation(mp3);
++    let offset = 0;
++    const end = mp3.length;
++
+     const frames = [];
+     if (major === 2) {
+         while (offset + 6 <= end) {
+@@ -976,8 +1043,8 @@
+             if (!/^[A-Z0-9]{3}$/.test(id)) break;
+             const size = (mp3[offset + 3] << 16) | (mp3[offset + 4] << 8) | mp3[offset + 5];
+             offset += 6;
+-            if (size <= 0 || offset + size > end) break;
+-            frames.push({ id, size, data: mp3.slice(offset, offset + size) });
++            if (offset + size > end) break;
++            if (size) frames.push({ id, size, data: mp3.slice(offset, offset + size) });
+             offset += size;
+         }
+         return { header, frames };
+@@ -997,16 +1064,43 @@
+     while (offset + 10 <= end) {
+         const id = String.fromCharCode(mp3[offset], mp3[offset + 1], mp3[offset + 2], mp3[offset + 3]);
+         if (!/^[A-Z0-9]{4}$/.test(id)) break;
+-        const size = major === 4 ?
+-            synchsafeToInt(mp3[offset + 4], mp3[offset + 5], mp3[offset + 6], mp3[offset + 7]) :
+-            u32be(mp3, offset + 4);
++        const size = major === 4 ? readId3v24FrameSize(mp3, offset, end) : u32be(mp3, offset + 4);
++        const formatFlags = mp3[offset + 9];
+         offset += 10;
+-        if (size <= 0 || offset + size > end) break;
+-        frames.push({ id, size, data: mp3.slice(offset, offset + size) });
++        if (offset + size > end) break;
++        if (size) frames.push({ id, size, ...unpackId3Frame(mp3.slice(offset, offset + size), formatFlags, major, unsynchronised) });
+         offset += size;
+     }
+ 
+     return { header, frames };
++}
++
++/** Reads an ID3v2.4 frame size, allowing for writers (such as old iTunes) that store a plain integer. */
++function readId3v24FrameSize(b, offset, end) {
++    const synchsafe = synchsafeToInt(b[offset + 4], b[offset + 5], b[offset + 6], b[offset + 7]);
++    const plain = u32be(b, offset + 4);
++    if (synchsafe === plain) return plain;
++    // A synchsafe integer never has the top bit of a byte set
++    if (plain & 0x80808080) return plain;
++    const leadsToFrame = (size) => {
++        const next = offset + 10 + size;
++        return next === end || (next < end && (b[next] === 0 || /^[A-Z0-9]{4}$/.test(ascii4(b, next))));
++    };
++    return !leadsToFrame(synchsafe) && leadsToFrame(plain) ? plain : synchsafe;
++}
++
++/** Strips the optional fields that ID3v2.3/v2.4 format flags add in front of the frame data. */
++function unpackId3Frame(data, flags, major, tagUnsynchronised) {
++    const isV4 = major === 4;
++    const grouped = (flags & (isV4 ? 0x40 : 0x20)) !== 0;
++    const compressed = (flags & (isV4 ? 0x08 : 0x80)) !== 0;
++    const encrypted = (flags & (isV4 ? 0x04 : 0x40)) !== 0;
++    const hasLength = isV4 ? (flags & 0x01) !== 0 : compressed;
++
++    let payload = data.slice((grouped ? 1 : 0) + (encrypted ? 1 : 0) + (hasLength ? 4 : 0));
++    if (isV4 && (tagUnsynchronised || (flags & 0x02))) payload = removeUnsynchronisation(payload);
++    const opaque = encrypted ? "encrypted" : compressed ? "compressed" : null;
++    return { data: payload, ...(opaque ? { opaque } : {}) };
+ }
+ 
+ /** Parses and skips ID3v2.3/v2.4 extended headers. */
+@@ -3726,9 +3820,9 @@
+ const FLAC_TYPE_NAMES = { 0: "STREAMINFO", 1: "PADDING", 2: "APPLICATION", 3: "SEEKTABLE", 4: "VORBIS_COMMENT", 5: "CUESHEET", 6: "PICTURE" };
+ 
+ /** Parses FLAC metadata blocks following the "fLaC" marker. */
+-function parseFlacMetaBlocks(b) {
++function parseFlacMetaBlocks(b, start) {
+     const blocks = [];
+-    let off = 4;
++    let off = start;
+     while (off + 4 <= b.length && blocks.length < 10000) {
+         const blockOffset = off;
+         const header = b[off];
+--- a/src/core/operations/ExtractAudioMetadata.mjs
++++ b/src/core/operations/ExtractAudioMetadata.mjs
+@@ -72,7 +72,7 @@
+                 m4a: () => parseMp4BestEffort(bytes, report),
+                 mov: () => parseMp4BestEffort(bytes, report),
+                 aiff: () => parseAiffBestEffort(bytes, report, maxTextBytes),
+-                aac: () => parseAacAdts(bytes, report),
++                aac: () => parseAacAdts(bytes, report, maxTextBytes),
+                 ac3: () => parseAc3(bytes, report),
+                 wma: () => parseWmaAsf(bytes, report),
+                 webm: () => parseMatroskaWebm(bytes, report, maxTextBytes),
+@@ -514,6 +514,7 @@
+         listSection(data.tags?.raw?.mp4?.keys, "MP4 Metadata Keys", (k) => row(k.index, `${k.namespace}:${k.key}`));
+         listSection(data.tags?.raw?.mp4?.metadata_payloads, "MP4 Metadata Payloads", (p) => row(p.path, summarizeMp4Payload(p)));
+ 
++        objSection(data.tags?.raw?.aiff?.format, "AIFF Format");
+         listSection(data.tags?.raw?.aiff?.chunks, "AIFF Chunks", (c) => row(c.id, decodedOrValue(c)));
+         objSection(data.tags?.raw?.aac, "AAC ADTS");
+         objSection(data.tags?.raw?.ac3, "AC3 (Dolby Digital)");
+@@ -872,7 +873,7 @@
+     id3v2.frames = id3v2.frames
+         .map((frame) => {
+             const compact = { ...frame };
+-            if (isTypedId3v2Frame(compact)) delete compact.decoded;
++            if (isTypedId3v2Frame(compact) && !compact.decoded?.warning) delete compact.decoded;
+             if (isC2paCarrierFrame(compact)) {
+                 compact.geob = {
+                     mimeType: compact.geob?.mimeType || null,

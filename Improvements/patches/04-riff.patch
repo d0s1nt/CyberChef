@@ -1,0 +1,181 @@
+--- a/src/core/lib/AudioMetaSchema.mjs
++++ b/src/core/lib/AudioMetaSchema.mjs
+@@ -76,6 +76,8 @@
+         return { type: "avi", mime: "video/x-msvideo" };
+     if (b.length >= 12 && ascii4(b, 0) === "BW64" && ascii4(b, 8) === "WAVE")
+         return { type: "bw64", mime: "audio/wav" };
++    if (b.length >= 12 && ascii4(b, 0) === "RF64" && ascii4(b, 8) === "WAVE")
++        return { type: "rf64", mime: "audio/wav" };
+     if (b.length >= 4 && ascii4(b, 0) === "fLaC")
+         return { type: "flac", mime: "audio/flac" };
+     if (b.length >= 4 && ascii4(b, 0) === "OggS") {
+--- a/src/core/lib/AudioParsers.mjs
++++ b/src/core/lib/AudioParsers.mjs
+@@ -235,11 +235,11 @@
+     report.detections.metadata_systems.push("riff_info");
+ 
+     const chunks = enumerateChunks(b, 12, b.length, 50000);
+-    const riff = { form_type: ascii4(b, 8), chunks: [], info: null, info_decoded: {}, bext: null, ixml: null, axml: null, ds64: null };
++    const riff = { form_type: ascii4(b, 8), format: null, chunks: [], info: null, info_decoded: {}, bext: null, ixml: null, axml: null, ds64: null };
+ 
+     const info = {};
+     for (const c of chunks) {
+-        const chunkEntry = { id: c.id, size: c.size, offset: c.dataOff };
++        const chunkEntry = riffChunkEntry(c);
+         riff.chunks.push(chunkEntry);
+         processRiffChunk(b, c, chunkEntry, riff, info, report, maxTextBytes);
+     }
+@@ -248,22 +248,77 @@
+     riff.info_decoded = Object.keys(riff.info_decoded).length ? riff.info_decoded : null;
+     report.tags.raw.riff = riff;
+     if (riff.info) mapCommon(report, riff.info, RIFF_TO_COMMON);
++    if (riff.format) setCommonDuration(report, waveDuration(riff, chunks.find((c) => c.id === "data")?.size || 0));
++}
++
++/** Describes a RIFF chunk for the report, noting when the file ends before the chunk does. */
++function riffChunkEntry(c) {
++    return {
++        id: c.id,
++        size: c.truncated ? c.declared_size : c.size,
++        offset: c.dataOff,
++        ...(c.truncated ? { truncated: true, available_size: c.size } : {}),
++    };
++}
++
++/** Parses a WAVE "fmt " chunk, including the WAVE_FORMAT_EXTENSIBLE fields. */
++function parseWaveFormat(b, off, size) {
++    if (size < 16) return null;
++    const formatTag = u16le(b, off);
++    const extensible = formatTag === 0xfffe && size >= 40;
++    const codecTag = extensible ? u16le(b, off + 24) : formatTag;
++    return {
++        codec: WAVE_CODECS[codecTag] || `0x${codecTag.toString(16).padStart(4, "0")}`,
++        format_tag: formatTag,
++        channels: u16le(b, off + 2),
++        sample_rate: u32le(b, off + 4),
++        byte_rate: u32le(b, off + 8),
++        block_align: u16le(b, off + 12),
++        bits_per_sample: u16le(b, off + 14),
++        ...(extensible ? { valid_bits_per_sample: u16le(b, off + 18), channel_mask: u32le(b, off + 20) } : {}),
++    };
+ }
+ 
++/** Computes WAVE duration from the sample count for compressed audio, or else from the data size. */
++function waveDuration(riff, dataBytes) {
++    const { codec, sample_rate, byte_rate } = riff.format;
++    const samples = riff.ds64?.sample_count || riff.fact_samples;
++    if (!["PCM", "IEEE float"].includes(codec) && samples && sample_rate) return samples / sample_rate;
++    return byte_rate ? dataBytes / byte_rate : 0;
++}
++
++/** Parses the 64-bit sizes that RF64/BW64 files store in their ds64 chunk. */
++function parseDs64(b, off, size) {
++    if (size < 28) return null;
++    const table = [];
++    const count = Math.min(u32le(b, off + 24), Math.floor((size - 28) / 12), 1000);
++    for (let i = 0, pos = off + 28; i < count; i++, pos += 12)
++        table.push({ id: ascii4(b, pos), size: Number(u64le(b, pos + 4)) });
++    return {
++        riff_size: Number(u64le(b, off)),
++        data_size: Number(u64le(b, off + 8)),
++        sample_count: Number(u64le(b, off + 16)),
++        table,
++    };
++}
++
+ /** Processes a single RIFF chunk, updating riff state and the report. */
+ function processRiffChunk(b, c, chunkEntry, riff, info, report, maxTextBytes) {
+     if (c.id === "ds64") {
+-        riff.ds64 = { present: true, size: c.size };
++        riff.ds64 = { present: true, size: c.size, ...parseDs64(b, c.dataOff, c.size) };
+         pushUnique(report.detections.metadata_systems, "bw64_ds64");
+         if (report.artifact.container.type === "wav") report.artifact.container.type = "bw64";
+     }
+ 
++    if (c.id === "fmt ") riff.format = parseWaveFormat(b, c.dataOff, c.size);
++    if (c.id === "fact" && c.size >= 4) riff.fact_samples = u32le(b, c.dataOff);
++
+     if (c.id === "LIST") {
+         const listType = ascii4(b, c.dataOff);
+         chunkEntry.list_type = listType;
+         chunkEntry.subchunks = [];
+         for (const s of enumerateChunks(b, c.dataOff + 4, c.dataOff + c.size, 10000)) {
+-            const subchunk = { id: s.id, size: s.size, offset: s.dataOff };
++            const subchunk = riffChunkEntry(s);
+             chunkEntry.subchunks.push(subchunk);
+             if (listType === "INFO") {
+                 const value = decodeLatin1Trim(b.slice(s.dataOff, s.dataOff + s.size));
+@@ -836,7 +891,15 @@
+ };
+ const ID3V1_TO_COMMON = { title: "title", artist: "artist", album: "album", year: "date", comment: "comment", genre: "genre", track: "track" };
+ const AIFF_TO_COMMON = { NAME: "title", AUTH: "artist", ANNO: "comment", "(c) ": "copyright" };
+-const RIFF_TO_COMMON = { INAM: "title", IART: "artist", ICMT: "comment", IGNR: "genre", ICRD: "date", ICOP: "copyright" };
++const RIFF_TO_COMMON = {
++    INAM: "title", IART: "artist", IPRD: "album", ICMT: "comment", IGNR: "genre", ICRD: "date",
++    ICOP: "copyright", ITRK: "track", ISFT: "software",
++};
++const WAVE_CODECS = {
++    0x0001: "PCM", 0x0002: "Microsoft ADPCM", 0x0003: "IEEE float", 0x0006: "A-law", 0x0007: "mu-law",
++    0x0011: "IMA ADPCM", 0x0031: "GSM 6.10", 0x0050: "MPEG Layer I/II", 0x0055: "MP3", 0x00ff: "AAC",
++    0x0161: "WMA v2", 0x2000: "AC-3",
++};
+ const ASF_CD_TO_COMMON = { title: "title", author: "artist", copyright: "copyright", description: "comment" };
+ const MP4_TO_COMMON = {
+     "\xa9nam": "title", "\xa9ART": "artist", "\xa9alb": "album", "\xa9day": "date",
+@@ -3762,15 +3825,27 @@
+     return { present: true, version: ver, size, count, flags, items };
+ }
+ 
+-/** Enumerates RIFF-style chunks (id + LE32 size) within a byte range, padding to even. */
++/**
++ * Enumerates RIFF-style chunks (id + LE32 size) within a byte range, padding to even.
++ * RF64/BW64 chunks sized 0xFFFFFFFF take their real size from the preceding ds64 chunk.
++ */
+ function enumerateChunks(b, start, end, maxCount) {
+     const chunks = [];
+     let off = start;
++    let ds64 = null;
+     while (off + 8 <= end && chunks.length < maxCount) {
+         const id = ascii4(b, off);
+-        const size = u32le(b, off + 4);
++        let size = u32le(b, off + 4);
+         const dataOff = off + 8;
+-        if (dataOff + size > end) break;
++        if (id === "ds64" && !ds64) ds64 = parseDs64(b, dataOff, Math.min(size, end - dataOff));
++        if (size === 0xffffffff && ds64)
++            size = (id === "data" ? ds64.data_size : ds64.table.find((entry) => entry.id === id)?.size) ?? size;
++        if (dataOff + size > end) {
++            // Skip trailing bytes that do not look like a chunk header
++            if (/^[\x20-\x7e]{4}$/.test(id))
++                chunks.push({ id, size: end - dataOff, declared_size: size, truncated: true, dataOff });
++            break;
++        }
+         chunks.push({ id, size, dataOff });
+         off = dataOff + size + (size % 2);
+     }
+--- a/src/core/operations/ExtractAudioMetadata.mjs
++++ b/src/core/operations/ExtractAudioMetadata.mjs
+@@ -64,6 +64,7 @@
+                 mp3: () => parseMp3(bytes, report, maxTextBytes),
+                 wav: () => parseRiffWave(bytes, report, maxTextBytes),
+                 bw64: () => parseRiffWave(bytes, report, maxTextBytes),
++                rf64: () => parseRiffWave(bytes, report, maxTextBytes),
+                 avi: () => parseRiffWave(bytes, report, maxTextBytes),
+                 flac: () => parseFlac(bytes, report, maxTextBytes),
+                 ogg: () => parseOgg(bytes, report),
+@@ -488,13 +489,14 @@
+             for (const c of data.tags.raw.vorbis_comments.comments) html += row(c.key, decodedOrValue(c));
+         }
+ 
++        objSection(data.tags?.raw?.riff?.format, "WAV Format");
+         objSection(data.tags?.raw?.riff?.info, "RIFF INFO", () => true);
+         objSection(data.tags?.raw?.riff?.info_decoded, "RIFF INFO Decoded", () => true);
+         objSection(data.tags?.raw?.riff?.bext, "BWF bext");
+         if (data.tags?.raw?.riff?.avi_main_header)
+             html += section("AVI Main Header") + row("Summary", summarizeAviMainHeader(data.tags.raw.riff.avi_main_header));
+         listSection(data.tags?.raw?.riff?.avi_stream_headers, "AVI Stream Headers", (s, i) => row(`Stream ${(i ?? 0) + 1}`, summarizeAviStreamHeader(s)));
+-        listSection(data.tags?.raw?.riff?.chunks, "RIFF Chunks", (c) => row(c.id, `${c.size} bytes @ offset ${c.offset}`));
++        listSection(data.tags?.raw?.riff?.chunks, "RIFF Chunks", (c) => row(c.id, `${c.size} bytes @ offset ${c.offset}${c.truncated ? ` (truncated; ${c.available_size ?? 0} bytes available)` : ""}`));
+         listSection(data.tags?.raw?.flac?.blocks, "FLAC Metadata Blocks", (b) => row(b.type, `${b.length} bytes`));
+ 
+         const mp4Technical = summarizeMp4Technical(data.tags?.raw?.mp4);

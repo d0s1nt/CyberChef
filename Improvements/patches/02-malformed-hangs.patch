@@ -1,0 +1,159 @@
+--- a/src/core/lib/AudioParsers.mjs
++++ b/src/core/lib/AudioParsers.mjs
+@@ -1208,14 +1208,17 @@
+     const ratingOff = Math.min(email.next, data.length);
+     const rating = ratingOff < data.length ? data[ratingOff] : null;
+     const counterBytes = data.slice(Math.min(ratingOff + 1, data.length));
++    // The counter may grow, but BigInt work on an arbitrarily long one is quadratic
++    const oversized = counterBytes.length > 16;
+     let counter = 0n;
+-    for (const byte of counterBytes) counter = (counter << 8n) | BigInt(byte);
++    if (!oversized) for (const byte of counterBytes) counter = (counter << 8n) | BigInt(byte);
+ 
+     return {
+         email: decodeLatin1Trim(email.valueBytes) || null,
+         rating,
+-        counter: counterBytes.length ? counter.toString() : null,
++        counter: counterBytes.length && !oversized ? counter.toString() : null,
+         counter_bytes: counterBytes.length,
++        ...(oversized ? { warning: "Counter is longer than 16 bytes; not decoded" } : {}),
+     };
+ }
+ 
+@@ -2256,7 +2259,7 @@
+ 
+ /** Parses the top-level ftyp atom. */
+ function parseMp4Ftyp(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     const brands = [];
+     for (let off = atom.data_offset + 8; off + 4 <= end; off += 4) {
+         const brand = ascii4(b, off);
+@@ -2271,7 +2274,7 @@
+ 
+ /** Parses an MP4 mvhd movie header atom. */
+ function parseMp4MovieHeader(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 20 > end) return null;
+ 
+     const version = b[atom.data_offset];
+@@ -2329,7 +2332,7 @@
+ 
+ /** Parses an MP4 tkhd track header atom. */
+ function parseMp4TrackHeader(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 24 > end) return null;
+ 
+     const version = b[atom.data_offset];
+@@ -2373,7 +2376,7 @@
+ 
+ /** Parses an MP4 mdhd media header atom. */
+ function parseMp4MediaHeader(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 24 > end) return null;
+ 
+     const version = b[atom.data_offset];
+@@ -2402,7 +2405,7 @@
+ 
+ /** Parses an MP4 hdlr atom. */
+ function parseMp4Handler(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 12 > end) return {};
+     const nameOff = atom.data_offset + 24;
+     const name = nameOff < end ? safeUtf8(b.slice(nameOff, end)).replace(/\u0000/g, "").trim() : null;
+@@ -2435,7 +2438,7 @@
+ 
+ /** Parses an MP4 sound media header. */
+ function parseMp4SoundMediaHeader(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 8 > end) return null;
+     return {
+         version: b[atom.data_offset],
+@@ -2461,7 +2464,7 @@
+ 
+ /** Parses stts time-to-sample entries. */
+ function parseMp4TimeToSample(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 8 > end) return null;
+     const entryCount = u32be(b, atom.data_offset + 4);
+     const entries = [];
+@@ -2483,7 +2486,7 @@
+ 
+ /** Parses stsz sample-size counters without retaining every size. */
+ function parseMp4SampleSizes(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 12 > end) return null;
+     const sampleSize = u32be(b, atom.data_offset + 4);
+     const sampleCount = u32be(b, atom.data_offset + 8);
+@@ -2507,7 +2510,7 @@
+ 
+ /** Parses stsc sample-to-chunk entries. */
+ function parseMp4SampleToChunk(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 8 > end) return null;
+     const entryCount = u32be(b, atom.data_offset + 4);
+     const entries = [];
+@@ -2523,7 +2526,7 @@
+ 
+ /** Parses stco/co64 chunk offsets as a compact preview. */
+ function parseMp4ChunkOffsets(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 8 > end) return null;
+     const entryCount = u32be(b, atom.data_offset + 4);
+     const is64 = atom.type === "co64";
+@@ -2553,7 +2556,7 @@
+ 
+ /** Parses MP4 stsd sample entries, including audio sample-entry core fields. */
+ function parseMp4SampleDescriptions(b, atom) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 8 > end) return null;
+     const entryCount = u32be(b, atom.data_offset + 4);
+     const entries = [];
+@@ -2771,6 +2774,11 @@
+     return null;
+ }
+ 
++/** Returns where an atom's data really ends, since a malformed file can declare any size up to 2^64. */
++function mp4AtomEnd(atom) {
++    return atom.offset + (atom.available_size ?? atom.size);
++}
++
+ /** Returns direct child atoms matching type. */
+ function childAtoms(atom, type) {
+     return (atom?.children || []).filter((child) => child.type === type);
+@@ -3300,7 +3308,7 @@
+ function parseMp4KeyTable(b, atoms) {
+     const keys = [];
+     for (const atom of findAtoms(atoms, "keys")) {
+-        const end = atom.offset + atom.size;
++        const end = mp4AtomEnd(atom);
+         if (atom.data_offset + 8 > end) continue;
+         const count = u32be(b, atom.data_offset + 4);
+         let off = atom.data_offset + 8;
+@@ -3469,7 +3477,7 @@
+ 
+ /** Parses the payload of an MP4 data atom. */
+ function parseMp4DataAtom(b, atom, parentType) {
+-    const end = atom.offset + atom.size;
++    const end = mp4AtomEnd(atom);
+     if (atom.data_offset + 8 > end) {
+         return {
+             data_type: null,
+@@ -3572,6 +3580,7 @@
+ 
+ /** Converts a hex integer to a JSON-safe number or string. */
+ function hexInt(hex) {
++    if (hex.length > 32) return `0x${hex.slice(0, 32)}...`;
+     const value = BigInt(`0x${hex}`);
+     return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
+ }

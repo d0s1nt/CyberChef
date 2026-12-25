@@ -1,0 +1,170 @@
+--- a/src/core/lib/AudioParsers.mjs
++++ b/src/core/lib/AudioParsers.mjs
+@@ -497,20 +497,31 @@
+ export function parseOgg(b, report) {
+     pushUnique(report.detections.metadata_systems, "ogg_opus_tags");
+ 
+-    const scanEnd = Math.min(b.length, 1024 * 1024);
+-    let tags = null;
+-    const opusTagsIdx = indexOfAscii(b, "OpusTags", 0, scanEnd);
+-    if (opusTagsIdx >= 0) {
+-        report.artifact.container.type = "opus";
+-        tags = parseVorbisComment(b.slice(opusTagsIdx + 8, scanEnd));
++    let tags = null, stream = null, isOpus = false;
++    const headers = readOggHeaders(b);
++    if (headers) {
++        isOpus = headers.codec === "Opus";
++        tags = parseVorbisComment(headers.comment);
++        stream = parseOggStream(b, headers);
++        setCommonDuration(report, stream?.duration_seconds);
+     } else {
+-        const vorbisIdx = indexOfAscii(b, "\x03vorbis", 0, scanEnd);
+-        if (vorbisIdx >= 0) tags = parseVorbisComment(b.slice(vorbisIdx + 7, scanEnd));
++        // Damaged or partial page structure: look for the comment header directly
++        const scanEnd = Math.min(b.length, 1024 * 1024);
++        const opusTagsIdx = indexOfAscii(b, "OpusTags", 0, scanEnd);
++        isOpus = opusTagsIdx >= 0;
++        if (isOpus) {
++            tags = parseVorbisComment(b.slice(opusTagsIdx + 8, scanEnd));
++        } else {
++            const vorbisIdx = indexOfAscii(b, "\x03vorbis", 0, scanEnd);
++            if (vorbisIdx >= 0) tags = parseVorbisComment(b.slice(vorbisIdx + 7, scanEnd));
++        }
+     }
++    if (isOpus) report.artifact.container.type = "opus";
+ 
+     report.tags.raw.ogg = {
+-        has_opustags: opusTagsIdx >= 0,
++        has_opustags: isOpus,
+         has_vorbis_comment: !!tags,
++        stream,
+     };
+ 
+     if (tags) {
+@@ -522,6 +533,116 @@
+     }
+ }
+ 
++/** Returns true when the bytes start with an ASCII marker. */
++function startsWithAscii(bytes, marker) {
++    return indexOfAscii(bytes, marker, 0, marker.length) === 0;
++}
++
++/** Joins byte ranges into one array. */
++function concatBytes(parts) {
++    const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
++    let off = 0;
++    for (const part of parts) {
++        out.set(part, off);
++        off += part.length;
++    }
++    return out;
++}
++
++/**
++ * Reassembles Ogg header packets from their pages until an audio comment header is found.
++ * Packets such as embedded cover art routinely span pages, with page headers in between.
++ */
++function readOggHeaders(b) {
++    const streams = new Map();
++    let off = 0;
++    while (off + 27 <= b.length && ascii4(b, off) === "OggS" && b[off + 4] === 0) {
++        const segments = b[off + 26];
++        const serial = u32le(b, off + 14);
++        if (!streams.has(serial)) streams.set(serial, { packets: [], parts: [] });
++        const stream = streams.get(serial);
++        const wanted = stream.packets.length < 3;
++        // Without the continuation flag, a pending partial packet was never finished
++        if (!(b[off + 5] & 0x01)) stream.parts = [];
++
++        let pos = off + 27 + segments;
++        let packetStart = pos;
++        for (let i = 0; i < segments; i++) {
++            const length = b[off + 27 + i];
++            pos += length;
++            if (pos > b.length) return null;
++            if (!wanted || length === 255) continue;
++
++            const packet = concatBytes([...stream.parts, b.subarray(packetStart, pos)]);
++            stream.parts = [];
++            packetStart = pos;
++            stream.packets.push(packet);
++            const comment = oggCommentHeader(stream.packets[0], packet);
++            if (comment) return { ...comment, identification: stream.packets[0], serial };
++        }
++        if (wanted && pos > packetStart) stream.parts.push(b.subarray(packetStart, pos));
++        if ([...streams.values()].every((s) => s.packets.length >= 3)) return null;
++        off = pos;
++    }
++    return null;
++}
++
++/** Returns the codec and Vorbis Comment body when a packet is an audio comment header. */
++function oggCommentHeader(identification, packet) {
++    if (startsWithAscii(packet, "OpusTags")) return { codec: "Opus", comment: packet.subarray(8) };
++    if (startsWithAscii(packet, "\x03vorbis")) return { codec: "Vorbis", comment: packet.subarray(7) };
++    if (startsWithAscii(identification, "\x7fFLAC") && (packet[0] & 0x7f) === 4)
++        return { codec: "FLAC", comment: packet.subarray(4) };
++    return null;
++}
++
++/** Parses the identification header of an Ogg audio stream and works out its duration. */
++function parseOggStream(b, { codec, identification, serial }) {
++    let stream = null, rate = 0, skip = 0;
++    if (codec === "Opus" && startsWithAscii(identification, "OpusHead") && identification.length >= 19) {
++        // Opus granule positions always count 48 kHz samples, whatever the input rate was
++        rate = 48000;
++        skip = u16le(identification, 10);
++        stream = {
++            codec,
++            version: identification[8],
++            channels: identification[9],
++            pre_skip: skip,
++            input_sample_rate: u32le(identification, 12),
++            output_gain_db: s16le(identification, 16) / 256,
++        };
++    } else if (codec === "Vorbis" && startsWithAscii(identification, "\x01vorbis") && identification.length >= 28) {
++        rate = u32le(identification, 12);
++        stream = {
++            codec,
++            version: u32le(identification, 7),
++            channels: identification[11],
++            sample_rate: rate,
++            nominal_bitrate: s32Value(u32le(identification, 20)),
++        };
++    } else if (codec === "FLAC") {
++        const info = parseFlacStreamInfo(identification.slice(17));
++        rate = info.sample_rate || 0;
++        stream = { codec, ...info };
++    }
++    if (!stream) return null;
++
++    const lastGranule = readLastOggGranule(b, serial);
++    if (rate && lastGranule > skip) stream.duration_seconds = (lastGranule - skip) / rate;
++    return stream;
++}
++
++/** Reads the final granule position of a stream from the last 128 KB of the file. */
++function readLastOggGranule(b, serial) {
++    for (let i = b.length - 27; i >= Math.max(0, b.length - 131072); i--) {
++        if (b[i] !== 0x4f || ascii4(b, i) !== "OggS" || b[i + 4] !== 0 || u32le(b, i + 14) !== serial) continue;
++        const granule = u64le(b, i + 6);
++        // All bits set means that no packet finishes on this page
++        if (granule !== 0xffffffffffffffffn) return Number(granule);
++    }
++    return 0;
++}
++
+ /** Best-effort top-level atom scan for MP4/M4A. */
+ export function parseMp4BestEffort(b, report) {
+     report.detections.metadata_systems.push("mp4_atoms");
+--- a/src/core/operations/ExtractAudioMetadata.mjs
++++ b/src/core/operations/ExtractAudioMetadata.mjs
+@@ -483,6 +483,7 @@
+         objSection(data.tags?.raw?.id3v1, "ID3v1", (v) => !!v);
+         listSection(data.tags?.raw?.apev2?.items, "APEv2 Tags", (i) => row(i.key, decodedOrValue(i)));
+ 
++        objSection(data.tags?.raw?.ogg?.stream, "Ogg Stream");
+         if (data.tags?.raw?.vorbis_comments?.comments?.length) {
+             html += section("Vorbis Comments");
+             html += row("Vendor", data.tags.raw.vorbis_comments.vendor);

@@ -30,7 +30,7 @@ export function indexOfAscii(b, s, start, end) {
 
 /** @returns {number} Unsigned 32-bit big-endian read. */
 export function u32be(bytes, off) {
-    return ((bytes[off] << 24) >>> 0) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3];
+    return (((bytes[off] << 24) >>> 0) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0;
 }
 
 /** @returns {number} Unsigned 32-bit little-endian read. */
