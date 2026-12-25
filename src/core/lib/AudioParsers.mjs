@@ -10,12 +10,12 @@
 
 import {
     ascii4, indexOfAscii,
-    u32be, u32le, u16le, u64le, synchsafeToInt,
+    u32be, u32le, u16le, u64le, synchsafeToInt, id3v2TagLength, removeUnsynchronisation,
     decodeUtf16LE, readNullTerminated, decodeText,
     safeUtf8, decodeLatin1Trim,
 } from "./AudioBytes.mjs";
 
-/** Parses MP3 metadata: ID3v2 frames, ID3v1 footer, APEv2 tags. */
+/** Parses MP3 metadata: ID3v2 frames, ID3v1 footer, APEv2 tags and the MPEG audio stream. */
 export function parseMp3(b, report, maxTextBytes = 1024 * 512) {
     processId3v2(b, report, maxTextBytes);
     processId3v1(b, report);
@@ -24,26 +24,130 @@ export function parseMp3(b, report, maxTextBytes = 1024 * 512) {
     if (ape) {
         report.detections.metadata_systems.push("apev2");
         report.tags.raw.apev2 = ape;
-        for (const item of ape.items || [])
+        for (const item of ape.items || []) {
+            const field = APE_TO_COMMON[item.key.toUpperCase()];
+            if (field && item.value && !item.binary) report.tags.common[field] = report.tags.common[field] || item.value;
+            if (item.content_type) {
+                const embedded = addEmbedded(report, `apev2:${item.key}`, item.content_type, item.data_length, null, item.filename);
+                if (item.image_metadata) embedded.metadata = item.image_metadata;
+            }
             recordElevenLabsMetadata(report, `apev2:${item.key}`, item);
+        }
     }
+
+    const mpeg = parseMpegStream(b, id3v2TagLength(b));
+    if (mpeg) {
+        report.tags.raw.mpeg = mpeg;
+        setCommonDuration(report, mpeg.duration_seconds);
+    }
+}
+
+/** Reads an MPEG audio frame header, returning null unless every field is valid. */
+function readMpegFrameHeader(b, off) {
+    if (off + 4 > b.length || b[off] !== 0xff || (b[off + 1] & 0xe0) !== 0xe0) return null;
+    const version = [2.5, null, 2, 1][(b[off + 1] >> 3) & 0x03];
+    const layer = [null, 3, 2, 1][(b[off + 1] >> 1) & 0x03];
+    const baseRate = [44100, 48000, 32000][(b[off + 2] >> 2) & 0x03];
+    if (!version || !layer || !baseRate) return null;
+
+    const bitrate = MPEG_BITRATES[version === 1 ? `1-${layer}` : layer === 1 ? "2-1" : "2-2"][b[off + 2] >> 4];
+    if (!bitrate) return null;
+
+    const sampleRate = baseRate / (version === 1 ? 1 : version === 2 ? 2 : 4);
+    const padding = (b[off + 2] >> 1) & 0x01;
+    const samples = layer === 1 ? 384 : layer === 3 && version !== 1 ? 576 : 1152;
+    const length = layer === 1 ?
+        (Math.floor(12000 * bitrate / sampleRate) + padding) * 4 :
+        Math.floor(samples * 125 * bitrate / sampleRate) + padding;
+    return { version, layer, bitrate, sampleRate, samples, length, mode: b[off + 3] >> 6 };
+}
+
+/** Finds the first MPEG audio frame at or shortly after start that is followed by a matching frame. */
+function findMpegFrame(b, start) {
+    const limit = Math.min(b.length - 4, start + 65536);
+    for (let off = start; off <= limit; off++) {
+        const frame = readMpegFrameHeader(b, off);
+        if (!frame) continue;
+        const next = readMpegFrameHeader(b, off + frame.length);
+        if (next && next.version === frame.version && next.layer === frame.layer && next.sampleRate === frame.sampleRate)
+            return { ...frame, off };
+    }
+    return null;
+}
+
+/** Summarizes the MPEG audio stream and any Xing/Info/VBRI header left by the encoder. */
+function parseMpegStream(b, start) {
+    const frame = findMpegFrame(b, start);
+    if (!frame) return null;
+
+    const vbr = parseMpegVbrHeader(b, frame);
+    const seconds = vbr?.frames ? vbr.frames * frame.samples / frame.sampleRate : 0;
+    return {
+        version: `MPEG-${frame.version}`,
+        layer: "I".repeat(frame.layer),
+        bitrate_kbps: vbr?.bytes && seconds ? Math.round(vbr.bytes * 8 / seconds / 1000) : frame.bitrate,
+        bitrate_mode: vbr?.mode || null,
+        sample_rate: frame.sampleRate,
+        channel_mode: ["Stereo", "Joint stereo", "Dual channel", "Mono"][frame.mode],
+        first_frame_offset: frame.off,
+        ...(vbr ? { header: vbr.header, frame_count: vbr.frames, encoder: vbr.encoder } : {}),
+        ...(seconds ? { duration_seconds: seconds } : {}),
+    };
+}
+
+/** Parses the Xing/Info or VBRI header held in the first frame of most MP3 files. */
+function parseMpegVbrHeader(b, frame) {
+    if (frame.layer !== 3) return null;
+    const vbri = frame.off + 36;
+    if (ascii4(b, vbri) === "VBRI" && vbri + 18 <= b.length)
+        return { header: "VBRI", mode: "VBR", bytes: u32be(b, vbri + 10), frames: u32be(b, vbri + 14), encoder: "Fraunhofer" };
+
+    // The header follows the side information, whose size depends on version and channels
+    const mono = frame.mode === 3;
+    const xing = frame.off + 4 + (frame.version === 1 ? (mono ? 17 : 32) : (mono ? 9 : 17));
+    const header = ascii4(b, xing);
+    if ((header !== "Xing" && header !== "Info") || xing + 8 > b.length) return null;
+
+    const flags = u32be(b, xing + 4);
+    let pos = xing + 8;
+    const readField = (flag, size) => {
+        if (!(flags & flag)) return null;
+        const value = pos + 4 <= b.length ? u32be(b, pos) : null;
+        pos += size;
+        return value;
+    };
+    const frames = readField(0x01, 4);
+    const bytes = readField(0x02, 4);
+    readField(0x04, 100);
+    readField(0x08, 4);
+    const encoder = decodeLatin1Trim(b.slice(pos, pos + 9));
+    return {
+        header,
+        mode: header === "Info" ? "CBR" : "VBR",
+        frames,
+        bytes,
+        encoder: /^[A-Za-z][\x20-\x7e]{3,}$/.test(encoder) ? encoder : null,
+    };
 }
 
 /** Iterates ID3v2 frames and populates the report. */
 function processId3v2(b, report, maxTextBytes) {
-    report.detections.metadata_systems.push("id3v2");
-
     const id3 = parseId3v2(b);
-    report.tags.raw.id3v2 = id3 ? { header: id3.header, frames: [] } : null;
+    // Chunked files can hold several ID3 chunks; a later one must not discard an earlier one
+    if (!report.tags.raw.id3v2) report.tags.raw.id3v2 = id3 ? { header: id3.header, frames: [] } : null;
 
     if (id3) {
+        pushUnique(report.detections.metadata_systems, "id3v2");
         for (const f of id3.frames) {
             const entry = { id: f.id, size: f.size, description: ID3_FRAME_DESCRIPTIONS[f.id] || null };
 
-            if (f.id[0] === "T" && f.id !== "TXXX" && f.id !== "TXX") {
-                const text = f.data?.length >= 1 ?
-                    decodeText(f.data.slice(1), f.data[0]).replace(/\u0000/g, "").trim() :
-                    "";
+            if (f.opaque) {
+                entry.decoded = {
+                    warning: `Frame is ${f.opaque}; contents not decoded`,
+                    data_hex_preview: bytesToHex(f.data.slice(0, 64)),
+                };
+            } else if (f.id[0] === "T" && f.id !== "TXXX" && f.id !== "TXX") {
+                const text = decodeId3TextValues(f.data);
                 const encoded = decodeEncodedTextValue(text);
                 const parsed = parseJsonMetadataValue(text);
                 entry.decoded = encoded || parsed !== null ? {
@@ -122,9 +226,24 @@ function processId3v2(b, report, maxTextBytes) {
 
             report.tags.raw.id3v2.frames.push(entry);
         }
-    } else {
-        report.detections.metadata_systems = report.detections.metadata_systems.filter((x) => x !== "id3v2");
     }
+}
+
+/** Decodes an ID3v2 text frame, keeping null-separated multiple values apart. */
+function decodeId3TextValues(data) {
+    if (!data?.length) return "";
+    return joinNullSeparated(decodeText(data.slice(1), data[0]));
+}
+
+/** Joins null-separated multiple values so that they do not run together. */
+function joinNullSeparated(text) {
+    return text.split("\u0000").map((value) => value.trim()).filter(Boolean).join(" / ");
+}
+
+/** Sets the common duration field unless another source already provided it. */
+function setCommonDuration(report, seconds) {
+    if (Number.isFinite(seconds) && seconds > 0)
+        report.tags.common.duration = report.tags.common.duration || `${seconds.toFixed(3)} s`;
 }
 
 /** Appends a raw metadata entry to a lazily-created array. */
@@ -185,10 +304,17 @@ function processGeobFrame(f, entry, report) {
     }
 }
 
+/** Number of embedded objects added per id prefix, so that numbering does not rescan the list. */
+const embeddedCounts = new WeakMap();
+
 /** Adds an embedded binary object summary without storing the payload bytes. */
 function addEmbedded(report, source, contentType, byteLength, description, filename) {
     const base = source.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "embedded";
-    const id = `${base}_${report.embedded.filter((x) => x.id.startsWith(`${base}_`)).length}`;
+    if (!embeddedCounts.has(report)) embeddedCounts.set(report, new Map());
+    const counts = embeddedCounts.get(report);
+    const index = counts.get(base) || 0;
+    counts.set(base, index + 1);
+    const id = `${base}_${index}`;
     const entry = {
         id,
         source,
@@ -216,11 +342,11 @@ export function parseRiffWave(b, report, maxTextBytes) {
     report.detections.metadata_systems.push("riff_info");
 
     const chunks = enumerateChunks(b, 12, b.length, 50000);
-    const riff = { form_type: ascii4(b, 8), chunks: [], info: null, info_decoded: {}, bext: null, ixml: null, axml: null, ds64: null };
+    const riff = { form_type: ascii4(b, 8), format: null, chunks: [], info: null, info_decoded: {}, bext: null, ixml: null, axml: null, ds64: null };
 
     const info = {};
     for (const c of chunks) {
-        const chunkEntry = { id: c.id, size: c.size, offset: c.dataOff };
+        const chunkEntry = riffChunkEntry(c);
         riff.chunks.push(chunkEntry);
         processRiffChunk(b, c, chunkEntry, riff, info, report, maxTextBytes);
     }
@@ -229,22 +355,77 @@ export function parseRiffWave(b, report, maxTextBytes) {
     riff.info_decoded = Object.keys(riff.info_decoded).length ? riff.info_decoded : null;
     report.tags.raw.riff = riff;
     if (riff.info) mapCommon(report, riff.info, RIFF_TO_COMMON);
+    if (riff.format) setCommonDuration(report, waveDuration(riff, chunks.find((c) => c.id === "data")?.size || 0));
+}
+
+/** Describes a RIFF chunk for the report, noting when the file ends before the chunk does. */
+function riffChunkEntry(c) {
+    return {
+        id: c.id,
+        size: c.truncated ? c.declared_size : c.size,
+        offset: c.dataOff,
+        ...(c.truncated ? { truncated: true, available_size: c.size } : {}),
+    };
+}
+
+/** Parses a WAVE "fmt " chunk, including the WAVE_FORMAT_EXTENSIBLE fields. */
+function parseWaveFormat(b, off, size) {
+    if (size < 16) return null;
+    const formatTag = u16le(b, off);
+    const extensible = formatTag === 0xfffe && size >= 40;
+    const codecTag = extensible ? u16le(b, off + 24) : formatTag;
+    return {
+        codec: WAVE_CODECS[codecTag] || `0x${codecTag.toString(16).padStart(4, "0")}`,
+        format_tag: formatTag,
+        channels: u16le(b, off + 2),
+        sample_rate: u32le(b, off + 4),
+        byte_rate: u32le(b, off + 8),
+        block_align: u16le(b, off + 12),
+        bits_per_sample: u16le(b, off + 14),
+        ...(extensible ? { valid_bits_per_sample: u16le(b, off + 18), channel_mask: u32le(b, off + 20) } : {}),
+    };
+}
+
+/** Computes WAVE duration from the sample count for compressed audio, or else from the data size. */
+function waveDuration(riff, dataBytes) {
+    const { codec, sample_rate, byte_rate } = riff.format;
+    const samples = riff.ds64?.sample_count || riff.fact_samples;
+    if (!["PCM", "IEEE float"].includes(codec) && samples && sample_rate) return samples / sample_rate;
+    return byte_rate ? dataBytes / byte_rate : 0;
+}
+
+/** Parses the 64-bit sizes that RF64/BW64 files store in their ds64 chunk. */
+function parseDs64(b, off, size) {
+    if (size < 28) return null;
+    const table = [];
+    const count = Math.min(u32le(b, off + 24), Math.floor((size - 28) / 12), 1000);
+    for (let i = 0, pos = off + 28; i < count; i++, pos += 12)
+        table.push({ id: ascii4(b, pos), size: Number(u64le(b, pos + 4)) });
+    return {
+        riff_size: Number(u64le(b, off)),
+        data_size: Number(u64le(b, off + 8)),
+        sample_count: Number(u64le(b, off + 16)),
+        table,
+    };
 }
 
 /** Processes a single RIFF chunk, updating riff state and the report. */
 function processRiffChunk(b, c, chunkEntry, riff, info, report, maxTextBytes) {
     if (c.id === "ds64") {
-        riff.ds64 = { present: true, size: c.size };
+        riff.ds64 = { present: true, size: c.size, ...parseDs64(b, c.dataOff, c.size) };
         pushUnique(report.detections.metadata_systems, "bw64_ds64");
         if (report.artifact.container.type === "wav") report.artifact.container.type = "bw64";
     }
+
+    if (c.id === "fmt ") riff.format = parseWaveFormat(b, c.dataOff, c.size);
+    if (c.id === "fact" && c.size >= 4) riff.fact_samples = u32le(b, c.dataOff);
 
     if (c.id === "LIST") {
         const listType = ascii4(b, c.dataOff);
         chunkEntry.list_type = listType;
         chunkEntry.subchunks = [];
         for (const s of enumerateChunks(b, c.dataOff + 4, c.dataOff + c.size, 10000)) {
-            const subchunk = { id: s.id, size: s.size, offset: s.dataOff };
+            const subchunk = riffChunkEntry(s);
             chunkEntry.subchunks.push(subchunk);
             if (listType === "INFO") {
                 const value = decodeLatin1Trim(b.slice(s.dataOff, s.dataOff + s.size));
@@ -285,6 +466,20 @@ function processRiffChunk(b, c, chunkEntry, riff, info, report, maxTextBytes) {
             id: `${key}_0`, source: `riff:${c.id}`, content_type: "application/xml",
             byte_length: payload.length, description: `${c.id} chunk`, filename: null,
         });
+    }
+
+    if (c.id === "id3 " || c.id === "ID3 ")
+        processId3v2(b.subarray(c.dataOff, c.dataOff + c.size), report, maxTextBytes);
+
+    if (c.id === "C2PA") {
+        const jumbf = parseJumbfContainer(b.slice(c.dataOff, c.dataOff + c.size));
+        recordC2paCarrier(report, {
+            source: "riff:C2PA",
+            content_type: C2PA_CONTENT_TYPE,
+            filename: null,
+            description: "C2PA chunk",
+            byte_length: c.size,
+        }, jumbf.boxes.length ? jumbf : null);
     }
 
     if (c.id === "avih") {
@@ -349,7 +544,10 @@ function parseAviStreamHeader(b, off, size) {
 export function parseFlac(b, report, maxTextBytes) {
     report.detections.metadata_systems.push("flac_metablocks");
 
-    const blocks = parseFlacMetaBlocks(b);
+    const tagLength = id3v2TagLength(b);
+    if (tagLength) processId3v2(b, report, maxTextBytes);
+
+    const blocks = parseFlacMetaBlocks(b, tagLength + 4);
     report.tags.raw.flac = { blocks: [] };
 
     for (const blk of blocks) {
@@ -399,20 +597,31 @@ export function parseFlac(b, report, maxTextBytes) {
 export function parseOgg(b, report) {
     pushUnique(report.detections.metadata_systems, "ogg_opus_tags");
 
-    const scanEnd = Math.min(b.length, 1024 * 1024);
-    let tags = null;
-    const opusTagsIdx = indexOfAscii(b, "OpusTags", 0, scanEnd);
-    if (opusTagsIdx >= 0) {
-        report.artifact.container.type = "opus";
-        tags = parseVorbisComment(b.slice(opusTagsIdx + 8, scanEnd));
+    let tags = null, stream = null, isOpus = false;
+    const headers = readOggHeaders(b);
+    if (headers) {
+        isOpus = headers.codec === "Opus";
+        tags = parseVorbisComment(headers.comment);
+        stream = parseOggStream(b, headers);
+        setCommonDuration(report, stream?.duration_seconds);
     } else {
-        const vorbisIdx = indexOfAscii(b, "\x03vorbis", 0, scanEnd);
-        if (vorbisIdx >= 0) tags = parseVorbisComment(b.slice(vorbisIdx + 7, scanEnd));
+        // Damaged or partial page structure: look for the comment header directly
+        const scanEnd = Math.min(b.length, 1024 * 1024);
+        const opusTagsIdx = indexOfAscii(b, "OpusTags", 0, scanEnd);
+        isOpus = opusTagsIdx >= 0;
+        if (isOpus) {
+            tags = parseVorbisComment(b.slice(opusTagsIdx + 8, scanEnd));
+        } else {
+            const vorbisIdx = indexOfAscii(b, "\x03vorbis", 0, scanEnd);
+            if (vorbisIdx >= 0) tags = parseVorbisComment(b.slice(vorbisIdx + 7, scanEnd));
+        }
     }
+    if (isOpus) report.artifact.container.type = "opus";
 
     report.tags.raw.ogg = {
-        has_opustags: opusTagsIdx >= 0,
+        has_opustags: isOpus,
         has_vorbis_comment: !!tags,
+        stream,
     };
 
     if (tags) {
@@ -422,6 +631,120 @@ export function parseOgg(b, report) {
         recordElevenLabsMetadata(report, "ogg:VORBIS_COMMENT", tags);
         addVorbisPictureEmbeds(report, "ogg:VORBIS_COMMENT", tags);
     }
+}
+
+/** Returns true when the bytes start with an ASCII marker. */
+function startsWithAscii(bytes, marker) {
+    return indexOfAscii(bytes, marker, 0, marker.length) === 0;
+}
+
+/** Joins byte ranges into one array. */
+function concatBytes(parts) {
+    const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let off = 0;
+    for (const part of parts) {
+        out.set(part, off);
+        off += part.length;
+    }
+    return out;
+}
+
+/**
+ * Reassembles Ogg header packets from their pages until an audio comment header is found.
+ * Packets such as embedded cover art routinely span pages, with page headers in between.
+ */
+function readOggHeaders(b) {
+    const streams = new Map();
+    let off = 0, unfinished = 0;
+    while (off + 27 <= b.length && ascii4(b, off) === "OggS" && b[off + 4] === 0) {
+        const segments = b[off + 26];
+        const serial = u32le(b, off + 14);
+        if (!streams.has(serial)) {
+            streams.set(serial, { packets: [], parts: [] });
+            unfinished++;
+        }
+        const stream = streams.get(serial);
+        const wanted = stream.packets.length < 3;
+        // Without the continuation flag, a pending partial packet was never finished
+        if (!(b[off + 5] & 0x01)) stream.parts = [];
+
+        let pos = off + 27 + segments;
+        let packetStart = pos;
+        for (let i = 0; i < segments; i++) {
+            const length = b[off + 27 + i];
+            pos += length;
+            if (pos > b.length) return null;
+            if (!wanted || length === 255) continue;
+
+            const packet = concatBytes([...stream.parts, b.subarray(packetStart, pos)]);
+            stream.parts = [];
+            packetStart = pos;
+            stream.packets.push(packet);
+            const comment = oggCommentHeader(stream.packets[0], packet);
+            if (comment) return { ...comment, identification: stream.packets[0], serial };
+        }
+        if (wanted && pos > packetStart) stream.parts.push(b.subarray(packetStart, pos));
+        if (wanted && stream.packets.length >= 3) unfinished--;
+        if (!unfinished) return null;
+        off = pos;
+    }
+    return null;
+}
+
+/** Returns the codec and Vorbis Comment body when a packet is an audio comment header. */
+function oggCommentHeader(identification, packet) {
+    if (startsWithAscii(packet, "OpusTags")) return { codec: "Opus", comment: packet.subarray(8) };
+    if (startsWithAscii(packet, "\x03vorbis")) return { codec: "Vorbis", comment: packet.subarray(7) };
+    if (startsWithAscii(identification, "\x7fFLAC") && (packet[0] & 0x7f) === 4)
+        return { codec: "FLAC", comment: packet.subarray(4) };
+    return null;
+}
+
+/** Parses the identification header of an Ogg audio stream and works out its duration. */
+function parseOggStream(b, { codec, identification, serial }) {
+    let stream = null, rate = 0, skip = 0;
+    if (codec === "Opus" && startsWithAscii(identification, "OpusHead") && identification.length >= 19) {
+        // Opus granule positions always count 48 kHz samples, whatever the input rate was
+        rate = 48000;
+        skip = u16le(identification, 10);
+        stream = {
+            codec,
+            version: identification[8],
+            channels: identification[9],
+            pre_skip: skip,
+            input_sample_rate: u32le(identification, 12),
+            output_gain_db: s16le(identification, 16) / 256,
+        };
+    } else if (codec === "Vorbis" && startsWithAscii(identification, "\x01vorbis") && identification.length >= 28) {
+        rate = u32le(identification, 12);
+        stream = {
+            codec,
+            version: u32le(identification, 7),
+            channels: identification[11],
+            sample_rate: rate,
+            nominal_bitrate: s32Value(u32le(identification, 20)),
+        };
+    } else if (codec === "FLAC") {
+        const info = parseFlacStreamInfo(identification.slice(17));
+        rate = info.sample_rate || 0;
+        stream = { codec, ...info };
+    }
+    if (!stream) return null;
+
+    const lastGranule = readLastOggGranule(b, serial);
+    if (rate && lastGranule > skip) stream.duration_seconds = (lastGranule - skip) / rate;
+    return stream;
+}
+
+/** Reads the final granule position of a stream from the last 128 KB of the file. */
+function readLastOggGranule(b, serial) {
+    for (let i = b.length - 27; i >= Math.max(0, b.length - 131072); i--) {
+        if (b[i] !== 0x4f || ascii4(b, i) !== "OggS" || b[i + 4] !== 0 || u32le(b, i + 14) !== serial) continue;
+        const granule = u64le(b, i + 6);
+        // All bits set means that no packet finishes on this page
+        if (granule !== 0xffffffffffffffffn) return Number(granule);
+    }
+    return 0;
 }
 
 /** Best-effort top-level atom scan for MP4/M4A. */
@@ -483,24 +806,19 @@ export function parseMp4BestEffort(b, report) {
 
     for (const payload of payloads) {
         recordElevenLabsMetadata(report, `mp4:${payload.path}`, payload);
-        if (payload.object_jumbf) {
-            report.provenance.c2pa.present = true;
-            pushUnique(report.detections.provenance_systems, "c2pa");
-            if (!report.provenance.c2pa.carrier) {
-                report.provenance.c2pa.carrier = {
-                    source: `mp4:${payload.path}`,
-                    content_type: payload.content_type || null,
-                    filename: null,
-                    description: payload.type,
-                    byte_length: payload.byte_length,
-                };
-            }
-            applyC2paJumbfMetadata(report, payload.object_jumbf);
+        if (payload.object_jumbf || payload.content_type === C2PA_CONTENT_TYPE) {
+            recordC2paCarrier(report, {
+                source: `mp4:${payload.path}`,
+                content_type: payload.content_type || null,
+                filename: null,
+                description: payload.type,
+                byte_length: payload.byte_length,
+            }, payload.object_jumbf);
         }
     }
 }
 
-/** Best-effort AIFF/AIFC chunk scanning for NAME, AUTH, ANNO. */
+/** Best-effort AIFF/AIFC chunk scanning for text chunks, COMM and ID3. */
 export function parseAiffBestEffort(b, report, maxTextBytes) {
     report.detections.metadata_systems.push("aiff_chunks");
     let off = 12;
@@ -536,14 +854,47 @@ export function parseAiffBestEffort(b, report, maxTextBytes) {
             recordElevenLabsMetadata(report, `aiff:${id}`, parsedChunk);
         }
 
+        if (id === "ID3 ") {
+            processId3v2(b.subarray(dataOff, dataOff + size), report, maxTextBytes);
+        } else if (id === "COMM" && size >= 18 && dataOff + 18 <= b.length) {
+            if (!report.tags.raw.aiff) report.tags.raw.aiff = { chunks: [] };
+            report.tags.raw.aiff.format = parseAiffFormat(b, dataOff, size);
+            setCommonDuration(report, report.tags.raw.aiff.format.duration_seconds);
+        }
+
         off = dataOff + size + (size % 2);
     }
 
     if (!report.tags.raw.aiff) report.tags.raw.aiff = {};
     report.tags.raw.aiff.chunk_index = chunks.slice(0, 500);
 
-    const nameChunk = report.tags.raw.aiff?.chunks?.find((ch) => ch.id === "NAME")?.value;
-    if (nameChunk) report.tags.common.title = report.tags.common.title || nameChunk;
+    for (const chunk of report.tags.raw.aiff.chunks || []) {
+        const field = AIFF_TO_COMMON[chunk.id];
+        const value = chunk.value.replace(/\u0000/g, "").trim();
+        if (value) report.tags.common[field] = report.tags.common[field] || value;
+    }
+}
+
+/** Parses the AIFF/AIFC COMM chunk. */
+function parseAiffFormat(b, off, size) {
+    const sampleFrames = u32be(b, off + 2);
+    const sampleRate = extended80(b, off + 8);
+    return {
+        channels: u16be(b, off),
+        sample_rate: sampleRate,
+        bits_per_sample: u16be(b, off + 6),
+        sample_frames: sampleFrames,
+        // Only AIFC has the compression type field
+        compression_type: ascii4(b, 8) === "AIFC" && size >= 22 ? ascii4(b, off + 18) || null : null,
+        ...(sampleRate ? { duration_seconds: sampleFrames / sampleRate } : {}),
+    };
+}
+
+/** Decodes a big-endian 80-bit extended float, returning null unless it is positive and finite. */
+function extended80(b, off) {
+    const exponent = (u16be(b, off) & 0x7fff) - 16383;
+    const value = u32be(b, off + 2) * 2 ** (exponent - 31) + u32be(b, off + 6) * 2 ** (exponent - 63);
+    return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 const AAC_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
@@ -559,8 +910,13 @@ const AAC_OBJECT_TYPE_NAMES = {
 };
 
 /** Parses AAC ADTS frame header for audio parameters. */
-export function parseAacAdts(b, report) {
+export function parseAacAdts(b, report, maxTextBytes = 1024 * 512) {
     report.detections.metadata_systems.push("adts_header");
+    const tagLength = id3v2TagLength(b);
+    if (tagLength) {
+        processId3v2(b, report, maxTextBytes);
+        b = b.subarray(tagLength);
+    }
     if (b.length < 7) return;
 
     const id = (b[1] >> 3) & 0x01;
@@ -718,6 +1074,15 @@ export function parseMatroskaWebm(b, report, maxTextBytes = 1024 * 512) {
     };
 }
 
+/** Bitrates in kb/s by header index, keyed by MPEG version (1, or 2 for 2 and 2.5) and layer. */
+const MPEG_BITRATES = {
+    "1-1": [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+    "1-2": [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    "1-3": [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    "2-1": [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+    "2-2": [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+};
+
 const ID3_FRAME_DESCRIPTIONS = {
     TIT2: "Title/songname/content description", TPE1: "Lead performer(s)/Soloist(s)",
     TRCK: "Track number/Position in set", TALB: "Album/Movie/Show title",
@@ -761,12 +1126,26 @@ const VORBIS_TO_COMMON = {
     TITLE: "title", ARTIST: "artist", ALBUM: "album", DATE: "date",
     TRACKNUMBER: "track", GENRE: "genre", COMMENT: "comment", COMPOSER: "composer", LANGUAGE: "language",
 };
+const APE_TO_COMMON = {
+    TITLE: "title", ARTIST: "artist", ALBUM: "album", YEAR: "date", TRACK: "track",
+    GENRE: "genre", COMMENT: "comment", COMPOSER: "composer", COPYRIGHT: "copyright", LANGUAGE: "language",
+};
+const IMAGE_FORMAT_MIME = { JPEG: "image/jpeg", PNG: "image/png", GIF: "image/gif", WebP: "image/webp" };
 const WMA_TO_COMMON = {
     "WM/ALBUMTITLE": "album", "WM/GENRE": "genre", "WM/YEAR": "date",
     "WM/TRACKNUMBER": "track", "WM/COMPOSER": "composer", "WM/LANGUAGE": "language",
 };
 const ID3V1_TO_COMMON = { title: "title", artist: "artist", album: "album", year: "date", comment: "comment", genre: "genre", track: "track" };
-const RIFF_TO_COMMON = { INAM: "title", IART: "artist", ICMT: "comment", IGNR: "genre", ICRD: "date", ICOP: "copyright" };
+const AIFF_TO_COMMON = { NAME: "title", AUTH: "artist", ANNO: "comment", "(c) ": "copyright" };
+const RIFF_TO_COMMON = {
+    INAM: "title", IART: "artist", IPRD: "album", ICMT: "comment", IGNR: "genre", ICRD: "date",
+    ICOP: "copyright", ITRK: "track", ISFT: "software",
+};
+const WAVE_CODECS = {
+    0x0001: "PCM", 0x0002: "Microsoft ADPCM", 0x0003: "IEEE float", 0x0006: "A-law", 0x0007: "mu-law",
+    0x0011: "IMA ADPCM", 0x0031: "GSM 6.10", 0x0050: "MPEG Layer I/II", 0x0055: "MP3", 0x00ff: "AAC",
+    0x0161: "WMA v2", 0x2000: "AC-3",
+};
 const ASF_CD_TO_COMMON = { title: "title", author: "artist", copyright: "copyright", description: "comment" };
 const MP4_TO_COMMON = {
     "\xa9nam": "title", "\xa9ART": "artist", "\xa9alb": "album", "\xa9day": "date",
@@ -880,6 +1259,9 @@ const JUMBF_CONTENT_TYPE_NAMES = {
     cbor: "CBOR assertion",
     json: "JSON assertion",
 };
+const C2PA_CONTENT_TYPE = "application/c2pa";
+/** Extended type of the ISO BMFF uuid box that carries a C2PA manifest store. */
+const C2PA_BMFF_UUID = "d8fec3d61b0e483c92975828877ec481";
 const COSE_HEADER_LABELS = {
     "1": "alg",
     "2": "crit",
@@ -952,13 +1334,16 @@ function parseId3v2(mp3) {
 
     const major = mp3[3], minor = mp3[4], flags = mp3[5];
     const tagSize = synchsafeToInt(mp3[6], mp3[7], mp3[8], mp3[9]);
-    let offset = 10;
-    let end = Math.min(mp3.length, 10 + tagSize);
     const header = { version: `${major}.${minor}`, flags, tag_size: tagSize };
-    if (major === 4 && (flags & 0x10)) {
-        header.footer_present = true;
-        end = Math.max(offset, end - 10);
-    }
+    // The tag size excludes the footer, so the frames still run to the end of it
+    if (major === 4 && (flags & 0x10)) header.footer_present = true;
+
+    // Before v2.4 unsynchronisation covers the whole tag; from v2.4 it is applied per frame
+    const unsynchronised = (flags & 0x80) !== 0;
+    mp3 = mp3.subarray(10, 10 + tagSize);
+    if (unsynchronised && major < 4) mp3 = removeUnsynchronisation(mp3);
+    let offset = 0;
+    const end = mp3.length;
 
     const frames = [];
     if (major === 2) {
@@ -967,8 +1352,8 @@ function parseId3v2(mp3) {
             if (!/^[A-Z0-9]{3}$/.test(id)) break;
             const size = (mp3[offset + 3] << 16) | (mp3[offset + 4] << 8) | mp3[offset + 5];
             offset += 6;
-            if (size <= 0 || offset + size > end) break;
-            frames.push({ id, size, data: mp3.slice(offset, offset + size) });
+            if (offset + size > end) break;
+            if (size) frames.push({ id, size, data: mp3.slice(offset, offset + size) });
             offset += size;
         }
         return { header, frames };
@@ -988,16 +1373,43 @@ function parseId3v2(mp3) {
     while (offset + 10 <= end) {
         const id = String.fromCharCode(mp3[offset], mp3[offset + 1], mp3[offset + 2], mp3[offset + 3]);
         if (!/^[A-Z0-9]{4}$/.test(id)) break;
-        const size = major === 4 ?
-            synchsafeToInt(mp3[offset + 4], mp3[offset + 5], mp3[offset + 6], mp3[offset + 7]) :
-            u32be(mp3, offset + 4);
+        const size = major === 4 ? readId3v24FrameSize(mp3, offset, end) : u32be(mp3, offset + 4);
+        const formatFlags = mp3[offset + 9];
         offset += 10;
-        if (size <= 0 || offset + size > end) break;
-        frames.push({ id, size, data: mp3.slice(offset, offset + size) });
+        if (offset + size > end) break;
+        if (size) frames.push({ id, size, ...unpackId3Frame(mp3.slice(offset, offset + size), formatFlags, major, unsynchronised) });
         offset += size;
     }
 
     return { header, frames };
+}
+
+/** Reads an ID3v2.4 frame size, allowing for writers (such as old iTunes) that store a plain integer. */
+function readId3v24FrameSize(b, offset, end) {
+    const synchsafe = synchsafeToInt(b[offset + 4], b[offset + 5], b[offset + 6], b[offset + 7]);
+    const plain = u32be(b, offset + 4);
+    if (synchsafe === plain) return plain;
+    // A synchsafe integer never has the top bit of a byte set
+    if (plain & 0x80808080) return plain;
+    const leadsToFrame = (size) => {
+        const next = offset + 10 + size;
+        return next === end || (next < end && (b[next] === 0 || /^[A-Z0-9]{4}$/.test(ascii4(b, next))));
+    };
+    return !leadsToFrame(synchsafe) && leadsToFrame(plain) ? plain : synchsafe;
+}
+
+/** Strips the optional fields that ID3v2.3/v2.4 format flags add in front of the frame data. */
+function unpackId3Frame(data, flags, major, tagUnsynchronised) {
+    const isV4 = major === 4;
+    const grouped = (flags & (isV4 ? 0x40 : 0x20)) !== 0;
+    const compressed = (flags & (isV4 ? 0x08 : 0x80)) !== 0;
+    const encrypted = (flags & (isV4 ? 0x04 : 0x40)) !== 0;
+    const hasLength = isV4 ? (flags & 0x01) !== 0 : compressed;
+
+    let payload = data.slice((grouped ? 1 : 0) + (encrypted ? 1 : 0) + (hasLength ? 4 : 0));
+    if (isV4 && (tagUnsynchronised || (flags & 0x02))) payload = removeUnsynchronisation(payload);
+    const opaque = encrypted ? "encrypted" : compressed ? "compressed" : null;
+    return { data: payload, ...(opaque ? { opaque } : {}) };
 }
 
 /** Parses and skips ID3v2.3/v2.4 extended headers. */
@@ -1055,7 +1467,7 @@ function decodeTxxx(data) {
     const enc = data[0];
     const { valueBytes: descBytes, next } = readNullTerminated(data, 1, enc);
     const desc = decodeText(descBytes, enc).replace(/\u0000/g, "").trim();
-    const val = decodeText(data.slice(next), enc).replace(/\u0000/g, "").trim();
+    const val = joinNullSeparated(decodeText(data.slice(next), enc));
     const result = { description: desc || null, value: val || null };
     Object.assign(result, decodedTextField(desc, "description_decoded"));
     const parsed = parseJsonMetadataValue(val);
@@ -1199,14 +1611,17 @@ function decodePopmFrame(data) {
     const ratingOff = Math.min(email.next, data.length);
     const rating = ratingOff < data.length ? data[ratingOff] : null;
     const counterBytes = data.slice(Math.min(ratingOff + 1, data.length));
+    // The counter may grow, but BigInt work on an arbitrarily long one is quadratic
+    const oversized = counterBytes.length > 16;
     let counter = 0n;
-    for (const byte of counterBytes) counter = (counter << 8n) | BigInt(byte);
+    if (!oversized) for (const byte of counterBytes) counter = (counter << 8n) | BigInt(byte);
 
     return {
         email: decodeLatin1Trim(email.valueBytes) || null,
         rating,
-        counter: counterBytes.length ? counter.toString() : null,
+        counter: counterBytes.length && !oversized ? counter.toString() : null,
         counter_bytes: counterBytes.length,
+        ...(oversized ? { warning: "Counter is longer than 16 bytes; not decoded" } : {}),
     };
 }
 
@@ -1273,12 +1688,40 @@ function decodeBinaryPayload(bytes, prefix) {
     return result;
 }
 
+const DECODE_LIMIT_WARNING = "Nested decoding limit reached; contents not decoded further";
+const MAX_DECODE_NESTING = 32;
+const decodeWork = { nesting: 0, remaining: 0 };
+
+/**
+ * Runs a decoder that can re-enter itself through other formats (text, CBOR, JUMBF).
+ * Each payload may be decoded several ways, so without a shared allowance the work grows
+ * exponentially with nesting. The allowance is set by the outermost payload's size.
+ */
+function withDecodeBudget(length, decode, onLimit) {
+    if (decodeWork.nesting === 0) decodeWork.remaining = 8192 + length * 64;
+    const cost = length + 32;
+    if (decodeWork.nesting >= MAX_DECODE_NESTING || cost > decodeWork.remaining) return onLimit();
+    decodeWork.remaining -= cost;
+    decodeWork.nesting++;
+    try {
+        return decode();
+    } finally {
+        decodeWork.nesting--;
+    }
+}
+
 /** Decodes text values that are themselves encoded as nested metadata wrappers. */
 function decodeEncodedTextValue(text, depth = 0) {
     if (depth >= 8) return null;
     if (!text || typeof text !== "string") return null;
     const trimmed = text.trim();
+    // Anything shorter can only be a short percent-encoded or data URL value, which cannot nest far
+    if (trimmed.length < 16) return decodeWrappedText(trimmed, depth);
+    return withDecodeBudget(trimmed.length, () => decodeWrappedText(trimmed, depth), () => ({ warning: DECODE_LIMIT_WARNING }));
+}
 
+/** Tries each supported text encoding on a trimmed value. */
+function decodeWrappedText(trimmed, depth) {
     const dataUrl = decodeDataUrl(trimmed);
     if (dataUrl) return summarizeEncodedBytes("data-url", dataUrl.bytes, depth, { media_type: dataUrl.media_type });
 
@@ -1711,13 +2154,71 @@ function s32Value(value) {
     return value > 0x7fffffff ? value - 0x100000000 : value;
 }
 
+/** Records where a C2PA manifest store was found and applies its decoded fields. */
+function recordC2paCarrier(report, carrier, jumbf) {
+    report.provenance.c2pa.present = true;
+    pushUnique(report.detections.provenance_systems, "c2pa");
+    if (!report.provenance.c2pa.carrier) report.provenance.c2pa.carrier = carrier;
+    applyC2paJumbfMetadata(report, jumbf);
+}
+
+/** Reads the FullBox header and purpose string that precede JUMBF data in a C2PA uuid box. */
+function readC2paUuidHeader(b, off, end) {
+    // Tolerate writers that omit the header and store JUMBF directly after the UUID
+    if (ascii4(b, off + 4) === "jumb") return { purpose: null, next: off };
+    const purposeField = readNullTerminated(b.subarray(0, end), off + 4, 0);
+    const purpose = decodeLatin1Trim(purposeField.valueBytes) || null;
+    // Every purpose except "merkle" is followed by a 64-bit offset to the first Merkle box
+    const next = purposeField.next + (purpose === "merkle" ? 0 : 8);
+    return { purpose, next: Math.min(next, end) };
+}
+
+/** Finds the active manifest, which C2PA defines as the last manifest in the store. */
+function findActiveC2paManifest(jumbf) {
+    // The last manifest is unknown if the box limit cut the store short
+    if (jumbf.truncated) return null;
+    const store = jumbf.boxes?.find((box) => box.description?.label === "c2pa");
+    const manifests = (store?.children || []).filter((box) => box.type === "jumb" && box.description?.label);
+    if (manifests.length) {
+        const active = manifests[manifests.length - 1];
+        return { urn: active.description.label, path: active.path };
+    }
+    const urns = (jumbf.labels || []).filter((label) => /^urn:(c2pa|uuid):/i.test(label));
+    return urns.length ? { urn: urns[urns.length - 1], path: null } : null;
+}
+
+/** Returns the text of a CBOR string, which may have been expanded with a decoded sidecar. */
+function c2paText(value) {
+    const text = typeof value === "string" ? value : value?.value;
+    return typeof text === "string" && text ? text : null;
+}
+
+/** Names the software that produced a claim (v1 claim_generator or v2 claim_generator_info). */
+function c2paClaimGenerator(claim) {
+    const info = Array.isArray(claim?.claim_generator_info) ? claim.claim_generator_info[0] : claim?.claim_generator_info;
+    const name = c2paText(info?.name);
+    if (name) return [name, c2paText(info.version)].filter(Boolean).join(" ");
+    return c2paText(claim?.claim_generator);
+}
+
+/** Copies claim and signature summary fields from one of the active manifest's payloads. */
+function applyActiveC2paPayload(c2pa, label, value) {
+    if (/^c2pa\.claim(\.v\d+)?$/.test(label || "")) {
+        const store = c2pa.manifest_store;
+        store.claim_generator = store.claim_generator || c2paClaimGenerator(value);
+        store.instance_id = store.instance_id || c2paText(value?.instanceID);
+    } else if (label === "c2pa.signature") {
+        c2pa.signature.algorithm = c2pa.signature.algorithm || value?.protected_headers?.alg?.name || null;
+    }
+}
+
 /** Applies decoded C2PA/JUMBF fields to the normalized provenance layer. */
 function applyC2paJumbfMetadata(report, jumbf) {
     if (!jumbf) return;
 
-    const activeManifest = jumbf.labels?.find((label) => /^urn:c2pa:/i.test(label));
+    const activeManifest = findActiveC2paManifest(jumbf);
     if (activeManifest && !report.provenance.c2pa.manifest_store.active_manifest_urn)
-        report.provenance.c2pa.manifest_store.active_manifest_urn = activeManifest;
+        report.provenance.c2pa.manifest_store.active_manifest_urn = activeManifest.urn;
     report.provenance.c2pa.jumbf = {
         format: jumbf.format,
         box_count: jumbf.box_count,
@@ -1735,6 +2236,8 @@ function applyC2paJumbfMetadata(report, jumbf) {
             label: payload.label || null,
             value,
         });
+        if (activeManifest?.path && payload.path.startsWith(`${activeManifest.path}.`))
+            applyActiveC2paPayload(report.provenance.c2pa, payload.label, value);
     }
 }
 
@@ -1794,11 +2297,32 @@ function labelCoseHeaders(headers) {
     return labelled;
 }
 
+/** Returns true when JSON text nests arrays or objects more deeply than the limit. */
+function jsonNestingExceeds(text, limit) {
+    let depth = 0, inString = false;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inString) {
+            if (ch === "\\") i++;
+            else if (ch === "\"") inString = false;
+        } else if (ch === "\"") {
+            inString = true;
+        } else if (ch === "[" || ch === "{") {
+            if (++depth > limit) return true;
+        } else if (ch === "]" || ch === "}") {
+            depth--;
+        }
+    }
+    return false;
+}
+
 /** Parses a JSON-looking text value, returning null when it is not JSON. */
 function parseJsonValue(text) {
     if (!text) return null;
     const trimmed = text.trim();
     if (trimmed[0] !== "{" && trimmed[0] !== "[") return null;
+    // Deeper values overflow the stack when the report is serialised, so leave them as text
+    if (jsonNestingExceeds(trimmed, 200)) return null;
     try {
         return JSON.parse(trimmed);
     } catch {
@@ -2071,7 +2595,7 @@ function analyseMp4SlackAtoms(b, flatAtoms) {
     const freeAtoms = flatAtoms
         .filter((atom) => ["free", "skip", "wide"].includes(atom.type))
         .map((atom) => {
-            const end = Math.min(b.length, atom.offset + atom.size);
+            const end = mp4AtomEnd(atom);
             const payload = b.slice(atom.data_offset, end);
             const strings = extractPrintableStrings(payload, 5, 10);
             return {
@@ -2189,7 +2713,7 @@ function collectMp4AbsentAttributionMarkers(flatAtoms, ilstItems, udtaItems, pay
 
 /** Parses the top-level ftyp atom. */
 function parseMp4Ftyp(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     const brands = [];
     for (let off = atom.data_offset + 8; off + 4 <= end; off += 4) {
         const brand = ascii4(b, off);
@@ -2204,7 +2728,7 @@ function parseMp4Ftyp(b, atom) {
 
 /** Parses an MP4 mvhd movie header atom. */
 function parseMp4MovieHeader(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 20 > end) return null;
 
     const version = b[atom.data_offset];
@@ -2262,7 +2786,7 @@ function parseMp4TrackMetadata(b, trak) {
 
 /** Parses an MP4 tkhd track header atom. */
 function parseMp4TrackHeader(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 24 > end) return null;
 
     const version = b[atom.data_offset];
@@ -2306,7 +2830,7 @@ function parseMp4TrackHeader(b, atom) {
 
 /** Parses an MP4 mdhd media header atom. */
 function parseMp4MediaHeader(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 24 > end) return null;
 
     const version = b[atom.data_offset];
@@ -2335,7 +2859,7 @@ function parseMp4MediaHeader(b, atom) {
 
 /** Parses an MP4 hdlr atom. */
 function parseMp4Handler(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 12 > end) return {};
     const nameOff = atom.data_offset + 24;
     const name = nameOff < end ? safeUtf8(b.slice(nameOff, end)).replace(/\u0000/g, "").trim() : null;
@@ -2368,7 +2892,7 @@ function parseMp4MovieHeaderTail(b, off, end) {
 
 /** Parses an MP4 sound media header. */
 function parseMp4SoundMediaHeader(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 8 > end) return null;
     return {
         version: b[atom.data_offset],
@@ -2394,7 +2918,7 @@ function parseMp4SampleTable(b, stbl) {
 
 /** Parses stts time-to-sample entries. */
 function parseMp4TimeToSample(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 8 > end) return null;
     const entryCount = u32be(b, atom.data_offset + 4);
     const entries = [];
@@ -2416,7 +2940,7 @@ function parseMp4TimeToSample(b, atom) {
 
 /** Parses stsz sample-size counters without retaining every size. */
 function parseMp4SampleSizes(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 12 > end) return null;
     const sampleSize = u32be(b, atom.data_offset + 4);
     const sampleCount = u32be(b, atom.data_offset + 8);
@@ -2440,7 +2964,7 @@ function parseMp4SampleSizes(b, atom) {
 
 /** Parses stsc sample-to-chunk entries. */
 function parseMp4SampleToChunk(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 8 > end) return null;
     const entryCount = u32be(b, atom.data_offset + 4);
     const entries = [];
@@ -2456,7 +2980,7 @@ function parseMp4SampleToChunk(b, atom) {
 
 /** Parses stco/co64 chunk offsets as a compact preview. */
 function parseMp4ChunkOffsets(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 8 > end) return null;
     const entryCount = u32be(b, atom.data_offset + 4);
     const is64 = atom.type === "co64";
@@ -2486,7 +3010,7 @@ function parseMp4ChunkOffsets(b, atom) {
 
 /** Parses MP4 stsd sample entries, including audio sample-entry core fields. */
 function parseMp4SampleDescriptions(b, atom) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 8 > end) return null;
     const entryCount = u32be(b, atom.data_offset + 4);
     const entries = [];
@@ -2580,8 +3104,9 @@ function parseMp4Esds(b, start, end) {
 }
 
 /** Parses MP4 descriptor records from an esds payload. */
-function parseMp4Descriptors(b, start, end) {
+function parseMp4Descriptors(b, start, end, depth = 0) {
     const descriptors = [];
+    if (depth >= 16) return descriptors;
     let off = start;
     while (off < end && descriptors.length < 100) {
         const header = readMp4DescriptorHeader(b, off, end);
@@ -2601,7 +3126,7 @@ function parseMp4Descriptors(b, start, end) {
             if (flags & 0x80) nestedStart += 2;
             if ((flags & 0x40) && nestedStart < dataEnd) nestedStart += 1 + b[nestedStart];
             if (flags & 0x20) nestedStart += 2;
-            descriptor.children = parseMp4Descriptors(b, nestedStart, dataEnd);
+            descriptor.children = parseMp4Descriptors(b, nestedStart, dataEnd, depth + 1);
         } else if (header.tag === 0x04) {
             if (header.data_offset + 13 <= dataEnd) {
                 descriptor.object_type_indication = b[header.data_offset];
@@ -2609,7 +3134,7 @@ function parseMp4Descriptors(b, start, end) {
                 descriptor.buffer_size = (b[header.data_offset + 2] << 16) | (b[header.data_offset + 3] << 8) | b[header.data_offset + 4];
                 descriptor.max_bit_rate = u32be(b, header.data_offset + 5);
                 descriptor.avg_bit_rate = u32be(b, header.data_offset + 9);
-                descriptor.children = parseMp4Descriptors(b, header.data_offset + 13, dataEnd);
+                descriptor.children = parseMp4Descriptors(b, header.data_offset + 13, dataEnd, depth + 1);
             }
         } else if (header.tag === 0x05) {
             descriptor.audio_specific_config = parseAacAudioSpecificConfig(b.slice(header.data_offset, dataEnd));
@@ -2704,6 +3229,11 @@ function findFirstAtom(atoms, path) {
     return null;
 }
 
+/** Returns where an atom's data really ends, since a malformed file can declare any size up to 2^64. */
+function mp4AtomEnd(atom) {
+    return atom.offset + (atom.available_size ?? atom.size);
+}
+
 /** Returns direct child atoms matching type. */
 function childAtoms(atom, type) {
     return (atom?.children || []).filter((child) => child.type === type);
@@ -2767,6 +3297,13 @@ function cleanMp4FourCc(value) {
 
 /** Parses a JUMBF/ISO BMFF box sequence and decodes JSON/CBOR/XML payload boxes. */
 function parseJumbfContainer(bytes) {
+    return withDecodeBudget(bytes.length, () => decodeJumbfContainer(bytes), () => ({
+        format: "jumbf", box_count: 0, truncated: true, labels: [], boxes: [], decoded_payloads: [],
+    }));
+}
+
+/** Parses a JUMBF box sequence without checking the nested decoding allowance. */
+function decodeJumbfContainer(bytes) {
     const state = { count: 0, maxBoxes: 500 };
     const boxes = parseJumbfBoxes(bytes, 0, bytes.length, [], 0, state);
     const decodedPayloads = [];
@@ -2930,22 +3467,25 @@ function stripJumbfDecodedPayloads(boxes) {
 
 /** Decodes a CBOR payload into JSON-compatible values. */
 function parseCborPayload(bytes) {
-    try {
-        const state = { count: 0, maxItems: 10000 };
-        const decoded = readCborValue(bytes, 0, 0, state);
-        return {
-            value: unwrapJsonValue(decoded.value, 0),
-            bytes_read: decoded.offset,
-            trailing_bytes: Math.max(0, bytes.length - decoded.offset),
-        };
-    } catch (e) {
-        return {
-            warning: String(e?.message || e),
-            byte_length: bytes.length,
-            hex_preview: bytesToHex(bytes.slice(0, 128)),
-            truncated: bytes.length > 128,
-        };
-    }
+    const failure = (warning) => ({
+        warning,
+        byte_length: bytes.length,
+        hex_preview: bytesToHex(bytes.slice(0, 128)),
+        truncated: bytes.length > 128,
+    });
+    return withDecodeBudget(bytes.length, () => {
+        try {
+            const state = { count: 0, maxItems: 10000 };
+            const decoded = readCborValue(bytes, 0, 0, state);
+            return {
+                value: unwrapJsonValue(decoded.value, 0),
+                bytes_read: decoded.offset,
+                trailing_bytes: Math.max(0, bytes.length - decoded.offset),
+            };
+        } catch (e) {
+            return failure(String(e?.message || e));
+        }
+    }, () => failure(DECODE_LIMIT_WARNING));
 }
 
 /** Reads one CBOR value. */
@@ -3233,7 +3773,7 @@ function mp4ChildStart(type, dataOff, parentPath) {
 function parseMp4KeyTable(b, atoms) {
     const keys = [];
     for (const atom of findAtoms(atoms, "keys")) {
-        const end = atom.offset + atom.size;
+        const end = mp4AtomEnd(atom);
         if (atom.data_offset + 8 > end) continue;
         const count = u32be(b, atom.data_offset + 4);
         let off = atom.data_offset + 8;
@@ -3254,7 +3794,7 @@ function parseMp4MetadataPayloads(b, flatAtoms) {
     const payloads = [];
     for (const atom of flatAtoms) {
         if (!["uuid", "XMP_", "xmp ", "xml ", "c2pa"].includes(atom.type)) continue;
-        const atomEnd = Math.min(b.length, atom.offset + atom.size);
+        const atomEnd = mp4AtomEnd(atom);
         let contentOff = atom.data_offset;
         const entry = {
             type: atom.type,
@@ -3265,6 +3805,12 @@ function parseMp4MetadataPayloads(b, flatAtoms) {
         if (atom.type === "uuid" && contentOff + 16 <= atomEnd) {
             entry.uuid = bytesToHex(b.slice(contentOff, contentOff + 16));
             contentOff += 16;
+            if (entry.uuid === C2PA_BMFF_UUID) {
+                const c2pa = readC2paUuidHeader(b, contentOff, atomEnd);
+                entry.content_type = C2PA_CONTENT_TYPE;
+                entry.c2pa_purpose = c2pa.purpose;
+                contentOff = c2pa.next;
+            }
             entry.byte_length = Math.max(0, atomEnd - contentOff);
         }
         const payload = b.slice(contentOff, atomEnd);
@@ -3300,7 +3846,7 @@ function parseMp4UdtaTextItems(b, atoms) {
         for (const child of udta.children || []) {
             if (child.type === "meta" || child.children?.length) continue;
             if (!MP4_TO_COMMON[child.type] && !/^[\xa9A-Za-z0-9 _-]{4}$/.test(child.type)) continue;
-            const value = decodeQuickTimeUdtaText(b.slice(child.data_offset, child.offset + child.size));
+            const value = decodeQuickTimeUdtaText(b.slice(child.data_offset, mp4AtomEnd(child)));
             if (!value) continue;
             const parsed = parseJsonMetadataValue(value);
             const encoded = decodeEncodedTextValue(value);
@@ -3390,13 +3936,14 @@ function parseMp4IlstItem(b, itemAtom, keyTable) {
 /** Parses mean/name children in MP4 freeform metadata atoms. */
 function parseMp4TextChild(b, atom) {
     if (!atom) return null;
-    const start = atom.data_offset + 4 <= atom.offset + atom.size ? atom.data_offset + 4 : atom.data_offset;
-    return safeUtf8(b.slice(start, atom.offset + atom.size)).replace(/\u0000/g, "").trim() || null;
+    const end = mp4AtomEnd(atom);
+    const start = atom.data_offset + 4 <= end ? atom.data_offset + 4 : atom.data_offset;
+    return safeUtf8(b.slice(start, end)).replace(/\u0000/g, "").trim() || null;
 }
 
 /** Parses the payload of an MP4 data atom. */
 function parseMp4DataAtom(b, atom, parentType) {
-    const end = atom.offset + atom.size;
+    const end = mp4AtomEnd(atom);
     if (atom.data_offset + 8 > end) {
         return {
             data_type: null,
@@ -3499,6 +4046,7 @@ function parseItunSmpb(value) {
 
 /** Converts a hex integer to a JSON-safe number or string. */
 function hexInt(hex) {
+    if (hex.length > 32) return `0x${hex.slice(0, 32)}...`;
     const value = BigInt(`0x${hex}`);
     return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
 }
@@ -3545,23 +4093,48 @@ function u64be(bytes, off) {
     return (BigInt(u32be(bytes, off)) << 32n) | BigInt(u32be(bytes, off + 4));
 }
 
+/** Finds the last APETAGEX marker in the final 32 KB, which is the footer of a well-formed tag. */
+function findApeMarker(b) {
+    for (let i = b.length - 8; i >= Math.max(0, b.length - 32768); i--)
+        if (b[i] === 0x41 && ascii4(b, i) === "APET" && ascii4(b, i + 4) === "AGEX") return i;
+    return -1;
+}
+
+/** Describes a binary APEv2 item without retaining its bytes. */
+function parseApeBinaryValue(key, bytes) {
+    // Cover art is stored as a null-terminated filename followed by the image
+    const nameEnd = /^cover art/i.test(key) ? bytes.indexOf(0) : -1;
+    const payload = bytes.slice(nameEnd + 1);
+    const contentType = IMAGE_FORMAT_MIME[detectBinaryFormat(payload)] || null;
+    const imageMetadata = contentType ? decodeImageMetadata(payload, contentType) : null;
+    return {
+        value: `(binary, ${payload.length} bytes)`,
+        binary: true,
+        data_length: payload.length,
+        filename: nameEnd > 0 ? safeUtf8(bytes.slice(0, nameEnd)) : null,
+        content_type: contentType,
+        ...(imageMetadata ? { image_metadata: imageMetadata } : {}),
+        ...(contentType ? {} : decodeBinaryPayload(payload, "data")),
+    };
+}
+
 /** Best-effort APEv2 tag parser scanning the last 32 KB. */
 function parseApeV2BestEffort(b) {
-    const scanStart = Math.max(0, b.length - 32768);
-    const idx = indexOfAscii(b, "APETAGEX", scanStart, b.length);
+    const idx = findApeMarker(b);
     if (idx < 0) return null;
     if (idx + 32 > b.length) return { present: true, warning: "APETAGEX found but footer truncated." };
 
     const ver = u32le(b, idx + 8), size = u32le(b, idx + 12);
     const count = u32le(b, idx + 16), flags = u32le(b, idx + 20);
 
-    const tagStart = idx + 32 - size;
-    if (tagStart < 0 || tagStart >= b.length)
+    // The size covers the items and footer but not the optional header
+    const isHeader = (flags & 0x20000000) !== 0;
+    let off = isHeader ? idx + 32 : idx + 32 - size;
+    if (size < 32 || off < 0)
         return { present: true, version: ver, size, count, flags, warning: "APEv2 bounds invalid (non-standard placement)." };
 
     const items = [];
-    let off = tagStart + 32;
-    const end = Math.min(b.length, idx);
+    const end = isHeader ? Math.min(b.length, idx + size) : idx;
     while (off + 8 < end && items.length < 5000) {
         const valueSize = u32le(b, off), itemFlags = u32le(b, off + 4);
         off += 8;
@@ -3570,9 +4143,14 @@ function parseApeV2BestEffort(b) {
         const key = decodeLatin1Trim(b.slice(off, keyEnd));
         off = keyEnd + 1;
         if (!key || off + valueSize > end) break;
-        const value = safeUtf8(b.slice(off, off + valueSize)).replace(/\u0000/g, "").trim();
-        const parsed = parseJsonMetadataValue(value);
+        const valueBytes = b.slice(off, off + valueSize);
         off += valueSize;
+        if (((itemFlags >> 1) & 0x03) === 1) {
+            items.push({ key, ...parseApeBinaryValue(key, valueBytes), flags: itemFlags });
+            continue;
+        }
+        const value = joinNullSeparated(safeUtf8(valueBytes));
+        const parsed = parseJsonMetadataValue(value);
         items.push({
             key,
             ...decodedTextField(key, "key_decoded"),
@@ -3586,15 +4164,27 @@ function parseApeV2BestEffort(b) {
     return { present: true, version: ver, size, count, flags, items };
 }
 
-/** Enumerates RIFF-style chunks (id + LE32 size) within a byte range, padding to even. */
+/**
+ * Enumerates RIFF-style chunks (id + LE32 size) within a byte range, padding to even.
+ * RF64/BW64 chunks sized 0xFFFFFFFF take their real size from the preceding ds64 chunk.
+ */
 function enumerateChunks(b, start, end, maxCount) {
     const chunks = [];
     let off = start;
+    let ds64 = null;
     while (off + 8 <= end && chunks.length < maxCount) {
         const id = ascii4(b, off);
-        const size = u32le(b, off + 4);
+        let size = u32le(b, off + 4);
         const dataOff = off + 8;
-        if (dataOff + size > end) break;
+        if (id === "ds64" && !ds64) ds64 = parseDs64(b, dataOff, Math.min(size, end - dataOff));
+        if (size === 0xffffffff && ds64)
+            size = (id === "data" ? ds64.data_size : ds64.table.find((entry) => entry.id === id)?.size) ?? size;
+        if (dataOff + size > end) {
+            // Skip trailing bytes that do not look like a chunk header
+            if (/^[\x20-\x7e]{4}$/.test(id))
+                chunks.push({ id, size: end - dataOff, declared_size: size, truncated: true, dataOff });
+            break;
+        }
         chunks.push({ id, size, dataOff });
         off = dataOff + size + (size % 2);
     }
@@ -3644,9 +4234,9 @@ function s16le(bytes, off) {
 const FLAC_TYPE_NAMES = { 0: "STREAMINFO", 1: "PADDING", 2: "APPLICATION", 3: "SEEKTABLE", 4: "VORBIS_COMMENT", 5: "CUESHEET", 6: "PICTURE" };
 
 /** Parses FLAC metadata blocks following the "fLaC" marker. */
-function parseFlacMetaBlocks(b) {
+function parseFlacMetaBlocks(b, start) {
     const blocks = [];
-    let off = 4;
+    let off = start;
     while (off + 4 <= b.length && blocks.length < 10000) {
         const blockOffset = off;
         const header = b[off];
@@ -4135,16 +4725,13 @@ function parseMatroskaAttachments(b, attachments, report) {
             if (objectMetadata.object_image) embedded.metadata = objectMetadata.object_image;
         }
         if (objectMetadata.object_jumbf || /c2pa|jumbf/i.test(mime || "")) {
-            report.provenance.c2pa.present = true;
-            pushUnique(report.detections.provenance_systems, "c2pa");
-            report.provenance.c2pa.carrier = report.provenance.c2pa.carrier || {
+            recordC2paCarrier(report, {
                 source: "matroska:Attachment",
                 content_type: mime,
                 filename,
                 description,
                 byte_length: bytes.length,
-            };
-            applyC2paJumbfMetadata(report, objectMetadata.object_jumbf);
+            }, objectMetadata.object_jumbf);
         }
         recordElevenLabsMetadata(report, `matroska:Attachment:${filename || rows.length}`, row);
         rows.push(row);

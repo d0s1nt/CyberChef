@@ -8,7 +8,7 @@
 
 /* eslint-disable camelcase */
 
-import { ascii4, indexOfAscii } from "./AudioBytes.mjs";
+import { ascii4, id3v2TagLength, indexOfAscii } from "./AudioBytes.mjs";
 
 /** Builds the empty report skeleton ready for a format parser to populate. */
 export function makeEmptyReport(filename, byteLength, container) {
@@ -53,8 +53,13 @@ export function makeEmptyReport(filename, byteLength, container) {
 
 /** Detects the audio container format from magic bytes. */
 export function sniffContainer(b) {
-    if (b.length >= 3 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33)
+    if (b.length >= 3 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) {
+        // ID3v2 tags are also prepended to FLAC and ADTS AAC streams
+        const audio = id3v2TagLength(b);
+        if (ascii4(b, audio) === "fLaC") return { type: "flac", mime: "audio/flac" };
+        if (b[audio] === 0xff && (b[audio + 1] & 0xf6) === 0xf0) return { type: "aac", mime: "audio/aac" };
         return { type: "mp3", mime: "audio/mpeg" };
+    }
     if (b.length >= 2 && b[0] === 0xff && (b[1] & 0xe0) === 0xe0) {
         if ((b[1] & 0x06) === 0x00) return { type: "aac", mime: "audio/aac" };
         return { type: "mp3", mime: "audio/mpeg" };
@@ -71,6 +76,8 @@ export function sniffContainer(b) {
         return { type: "avi", mime: "video/x-msvideo" };
     if (b.length >= 12 && ascii4(b, 0) === "BW64" && ascii4(b, 8) === "WAVE")
         return { type: "bw64", mime: "audio/wav" };
+    if (b.length >= 12 && ascii4(b, 0) === "RF64" && ascii4(b, 8) === "WAVE")
+        return { type: "rf64", mime: "audio/wav" };
     if (b.length >= 4 && ascii4(b, 0) === "fLaC")
         return { type: "flac", mime: "audio/flac" };
     if (b.length >= 4 && ascii4(b, 0) === "OggS") {

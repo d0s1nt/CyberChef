@@ -64,6 +64,7 @@ class ExtractAudioMetadata extends Operation {
                 mp3: () => parseMp3(bytes, report, maxTextBytes),
                 wav: () => parseRiffWave(bytes, report, maxTextBytes),
                 bw64: () => parseRiffWave(bytes, report, maxTextBytes),
+                rf64: () => parseRiffWave(bytes, report, maxTextBytes),
                 avi: () => parseRiffWave(bytes, report, maxTextBytes),
                 flac: () => parseFlac(bytes, report, maxTextBytes),
                 ogg: () => parseOgg(bytes, report),
@@ -72,7 +73,7 @@ class ExtractAudioMetadata extends Operation {
                 m4a: () => parseMp4BestEffort(bytes, report),
                 mov: () => parseMp4BestEffort(bytes, report),
                 aiff: () => parseAiffBestEffort(bytes, report, maxTextBytes),
-                aac: () => parseAacAdts(bytes, report),
+                aac: () => parseAacAdts(bytes, report, maxTextBytes),
                 ac3: () => parseAc3(bytes, report),
                 wma: () => parseWmaAsf(bytes, report),
                 webm: () => parseMatroskaWebm(bytes, report, maxTextBytes),
@@ -452,6 +453,8 @@ class ExtractAudioMetadata extends Operation {
         listSection(forensic.osint_next_steps, "Attribution Next Steps", (step) =>
             row(step.method || "(step)", step));
 
+        objSection(data.tags?.raw?.mpeg, "MPEG Audio Stream");
+
         const id3v2Frames = data.tags?.raw?.id3v2?.frames || [];
         const geobFrames = id3v2Frames.filter((f) => f.geob);
         const displayId3v2Frames = id3v2Frames.filter((f) => !isC2paCarrierFrame(f));
@@ -482,19 +485,21 @@ class ExtractAudioMetadata extends Operation {
         objSection(data.tags?.raw?.id3v1, "ID3v1", (v) => !!v);
         listSection(data.tags?.raw?.apev2?.items, "APEv2 Tags", (i) => row(i.key, decodedOrValue(i)));
 
+        objSection(data.tags?.raw?.ogg?.stream, "Ogg Stream");
         if (data.tags?.raw?.vorbis_comments?.comments?.length) {
             html += section("Vorbis Comments");
             html += row("Vendor", data.tags.raw.vorbis_comments.vendor);
             for (const c of data.tags.raw.vorbis_comments.comments) html += row(c.key, decodedOrValue(c));
         }
 
+        objSection(data.tags?.raw?.riff?.format, "WAV Format");
         objSection(data.tags?.raw?.riff?.info, "RIFF INFO", () => true);
         objSection(data.tags?.raw?.riff?.info_decoded, "RIFF INFO Decoded", () => true);
         objSection(data.tags?.raw?.riff?.bext, "BWF bext");
         if (data.tags?.raw?.riff?.avi_main_header)
             html += section("AVI Main Header") + row("Summary", summarizeAviMainHeader(data.tags.raw.riff.avi_main_header));
         listSection(data.tags?.raw?.riff?.avi_stream_headers, "AVI Stream Headers", (s, i) => row(`Stream ${(i ?? 0) + 1}`, summarizeAviStreamHeader(s)));
-        listSection(data.tags?.raw?.riff?.chunks, "RIFF Chunks", (c) => row(c.id, `${c.size} bytes @ offset ${c.offset}`));
+        listSection(data.tags?.raw?.riff?.chunks, "RIFF Chunks", (c) => row(c.id, `${c.size} bytes @ offset ${c.offset}${c.truncated ? ` (truncated; ${c.available_size ?? 0} bytes available)` : ""}`));
         listSection(data.tags?.raw?.flac?.blocks, "FLAC Metadata Blocks", (b) => row(b.type, `${b.length} bytes`));
 
         const mp4Technical = summarizeMp4Technical(data.tags?.raw?.mp4);
@@ -514,6 +519,7 @@ class ExtractAudioMetadata extends Operation {
         listSection(data.tags?.raw?.mp4?.keys, "MP4 Metadata Keys", (k) => row(k.index, `${k.namespace}:${k.key}`));
         listSection(data.tags?.raw?.mp4?.metadata_payloads, "MP4 Metadata Payloads", (p) => row(p.path, summarizeMp4Payload(p)));
 
+        objSection(data.tags?.raw?.aiff?.format, "AIFF Format");
         listSection(data.tags?.raw?.aiff?.chunks, "AIFF Chunks", (c) => row(c.id, decodedOrValue(c)));
         objSection(data.tags?.raw?.aac, "AAC ADTS");
         objSection(data.tags?.raw?.ac3, "AC3 (Dolby Digital)");
@@ -545,6 +551,11 @@ class ExtractAudioMetadata extends Operation {
             }
             if (data.provenance.c2pa.manifest_store?.active_manifest_urn)
                 html += row("Active manifest", data.provenance.c2pa.manifest_store.active_manifest_urn);
+            if (data.provenance.c2pa.manifest_store?.claim_generator)
+                html += row("Claim generator", data.provenance.c2pa.manifest_store.claim_generator);
+            if (data.provenance.c2pa.signature?.algorithm)
+                html += row("Signature algorithm", data.provenance.c2pa.signature.algorithm);
+            html += row("Signature validation", "Not performed (manifest structure is decoded, not verified)");
             if (data.provenance.c2pa.jumbf) {
                 const jumbf = data.provenance.c2pa.jumbf;
                 html += section("C2PA/JUMBF Structure");
@@ -867,7 +878,7 @@ function compactId3v2(report) {
     id3v2.frames = id3v2.frames
         .map((frame) => {
             const compact = { ...frame };
-            if (isTypedId3v2Frame(compact)) delete compact.decoded;
+            if (isTypedId3v2Frame(compact) && !compact.decoded?.warning) delete compact.decoded;
             if (isC2paCarrierFrame(compact)) {
                 compact.geob = {
                     mimeType: compact.geob?.mimeType || null,

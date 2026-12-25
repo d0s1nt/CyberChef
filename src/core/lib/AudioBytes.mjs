@@ -53,6 +53,24 @@ export function synchsafeToInt(b0, b1, b2, b3) {
     return ((b0 & 0x7f) << 21) | ((b1 & 0x7f) << 14) | ((b2 & 0x7f) << 7) | (b3 & 0x7f);
 }
 
+/** @returns {number} Total length of an ID3v2 tag at the start of the data, or 0 if there is none. */
+export function id3v2TagLength(b) {
+    if (b.length < 10 || b[0] !== 0x49 || b[1] !== 0x44 || b[2] !== 0x33) return 0;
+    const hasFooter = b[3] === 4 && (b[5] & 0x10) !== 0;
+    return 10 + synchsafeToInt(b[6], b[7], b[8], b[9]) + (hasFooter ? 10 : 0);
+}
+
+/** @returns {Uint8Array} Bytes with ID3v2 unsynchronisation reversed (0xFF 0x00 becomes 0xFF). */
+export function removeUnsynchronisation(bytes) {
+    const out = new Uint8Array(bytes.length);
+    let length = 0;
+    for (let i = 0; i < bytes.length; i++) {
+        out[length++] = bytes[i];
+        if (bytes[i] === 0xff && bytes[i + 1] === 0x00) i++;
+    }
+    return out.slice(0, length);
+}
+
 /** @returns {string} Decoded UTF-16LE byte range, nulls stripped. */
 export function decodeUtf16LE(b, off, len) {
     if (len <= 0 || off + len > b.length) return "";
@@ -81,8 +99,10 @@ const ID3_ENCODINGS = ["iso-8859-1", "utf-16", "utf-16be", "utf-8"];
 /** @returns {string} Text decoded using ID3v2 encoding byte (0=latin1, 1=utf16, 2=utf16be, 3=utf8). */
 export function decodeText(bytes, encoding) {
     if (!bytes || bytes.length === 0) return "";
+    // TextDecoder treats "utf-16" as little-endian and does not act on a big-endian BOM
+    const bigEndianBom = encoding === 1 && bytes[0] === 0xfe && bytes[1] === 0xff;
     try {
-        return new TextDecoder(ID3_ENCODINGS[encoding] || "utf-16").decode(bytes);
+        return new TextDecoder(bigEndianBom ? "utf-16be" : ID3_ENCODINGS[encoding] || "utf-16").decode(bytes);
     } catch {
         return safeUtf8(bytes);
     }
